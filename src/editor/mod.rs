@@ -11,7 +11,7 @@ use gpui::{
     actions, div, point, prelude::*, px,
 };
 use notify_debouncer_mini::notify::RecommendedWatcher;
-use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
+use notify_debouncer_mini::{DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher};
 use unicode_segmentation::UnicodeSegmentation;
@@ -5628,11 +5628,19 @@ fn new_fs_debouncer(
     new_debouncer(
         Duration::from_millis(400),
         move |res: DebounceEventResult| {
-            if let Ok(events) = res {
-                let paths: Vec<PathBuf> = events.into_iter().map(|e| e.path).collect();
-                if !paths.is_empty() {
-                    let _ = fs_tx.unbounded_send(paths);
+            match res {
+                Ok(DebouncedEventBatch::Events(events)) => {
+                    let paths: Vec<PathBuf> = events.into_iter().map(|e| e.path).collect();
+                    if !paths.is_empty() {
+                        let _ = fs_tx.unbounded_send(paths);
+                    }
                 }
+                // The backend dropped events: an empty batch asks
+                // `on_fs_events` to treat every watched path as changed.
+                Ok(DebouncedEventBatch::Rescan) => {
+                    let _ = fs_tx.unbounded_send(Vec::new());
+                }
+                Ok(_) | Err(_) => {}
             }
         },
     )
@@ -5953,7 +5961,7 @@ impl Render for Editor {
         let settings = cx.global::<crate::settings::Settings>();
         let font_size = settings.font_size() * self.global_text_scale_factor();
         let line_height = settings.line_height() * self.global_text_scale_factor();
-        let font_family = settings.font_family().to_string();
+        let font = settings.font();
         div()
             .key_context("Editor")
             .track_focus(&self.focus_handle)
@@ -5962,7 +5970,7 @@ impl Render for Editor {
             .p(px(8.))
             .bg(background)
             .text_color(foreground)
-            .font_family(font_family)
+            .font(font)
             .text_size(px(font_size))
             .line_height(px(line_height))
             .on_action(cx.listener(Self::act_backspace))
