@@ -88,6 +88,8 @@ mod minibuffer;
 mod modeline;
 #[cfg(test)]
 mod modes_e2e_tests;
+mod mux_client;
+mod mux_host;
 mod narrow;
 #[cfg(test)]
 mod narrow_tests;
@@ -299,7 +301,14 @@ struct GlobalizedMinor {
     turn_on: String,
 }
 
+fn next_doc_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 struct Document {
+    /// Stable monotonic buffer ID (used by the HTTPS buffer multiplexer).
+    id: u64,
     /// Buffer name shown in the mode line (e.g. `*scratch*`, `main.scm`).
     name: String,
     /// File this buffer is visiting, if any.
@@ -371,6 +380,8 @@ struct Document {
     /// The accessible portion while narrowed (Emacs `narrow-to-region`), as
     /// byte offsets; `None` when the whole buffer is accessible. See [`narrow`].
     narrow: Option<Range<usize>>,
+    /// Remote multiplexer buffer handle when this buffer proxies a remote host.
+    remote: Option<Box<mux_client::RemoteDocHandle>>,
 }
 
 impl Document {
@@ -676,6 +687,8 @@ pub struct Editor {
     echo_count: usize,
     /// The MCP server (src/mcp.rs), when the `mcp-server` option is on.
     mcp: Option<mcp::McpState>,
+    mux_host: Option<mux_host::MuxHostState>,
+    mux_clients: mux_client::MuxClientManager,
     /// The window this editor renders in, recorded on first render: the MCP
     /// `press_keys` tool dispatches keystrokes through it.
     window_handle: Option<gpui::AnyWindowHandle>,
@@ -1182,6 +1195,7 @@ struct ResizeDrag {
 /// shared pool, windows are views — adapted to Macros' single-active-buffer
 /// editor: only the selected pane is "live" (editable); switching panes
 /// (`other-window`) makes that pane's buffer active.
+#[derive(Clone)]
 struct Pane {
     id: usize,
     buffer: String,
@@ -1587,6 +1601,8 @@ impl Editor {
             messages: BoundedRing::new(MESSAGES_CAP),
             echo_count: 0,
             mcp: None,
+            mux_host: None,
+            mux_clients: mux_client::MuxClientManager::default(),
             window_handle: None,
             mcp_log: BoundedRing::new(mcp::MCP_LOG_CAP),
             lsp_log: BoundedRing::new(lsp_methods::LSP_LOG_CAP),
@@ -2117,7 +2133,10 @@ impl Editor {
             let end = self.active.buffer.len();
             self.active.buffer.replace(end..end, &entry);
             self.lines.clear();
+            let id = self.active.id;
+            self.mux_host_on_text_edit(id, end, end, "", &entry);
         } else if let Some(doc) = self.inactive_doc_mut(name) {
+            let doc_id = doc.id;
             let end = doc.buffer.len();
             doc.buffer.replace(end..end, &entry);
             // Bound growth (only while not being viewed): keep the last N lines.
@@ -2138,6 +2157,11 @@ impl Editor {
                 let scroll = f32::from(doc.scroll_offset) - dropped as f32 * lh;
                 doc.scroll_offset = px(scroll.max(0.0));
                 trimmed = Some((cut, dropped, doc.buffer.len()));
+            }
+            if trimmed.is_some() {
+                self.mux_host_on_doc_replaced(doc_id);
+            } else {
+                self.mux_host_on_text_edit(doc_id, end, end, "", &entry);
             }
             // A non-selected window showing the log keeps its own point and
             // scroll: shift those the same way, or its view drifts a line per
@@ -2547,6 +2571,7 @@ fn blank_document(
     modes: ModeStack,
 ) -> Document {
     Document {
+        id: next_doc_id(),
         name,
         path,
         buffer: Buffer::new(contents),
@@ -2577,6 +2602,7 @@ fn blank_document(
         hex: None,
         repl_input: None,
         narrow: None,
+        remote: None,
     }
 }
 

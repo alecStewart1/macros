@@ -39,12 +39,23 @@ impl Editor {
         // Not shown anywhere: switch the selected window to a fresh buffer.
         let current = self.snapshot_active();
         // Replace any stale buffer of the same name, then install fresh.
+        let replaced_ids: Vec<_> = self
+            .inactive
+            .iter()
+            .filter(|d| d.name == name)
+            .map(|d| d.id)
+            .collect();
+        for old_id in replaced_ids {
+            self.mux_host_on_buffer_removed(old_id);
+        }
         self.inactive.retain(|d| d.name != name);
         self.inactive.push(current);
         self.install_active(make_special_document(name, &mode, &text));
         self.active.line_faces = faces;
         self.move_to(0, cx);
         self.active.modified = false;
+        let new_id = self.active.id;
+        self.mux_host_on_buffer_added(new_id);
         cx.notify();
     }
 
@@ -71,6 +82,7 @@ impl Editor {
         if self.active.name == name {
             // Active: identical to the in-place branch of `render_buffer`.
             self.active.line_icons.clear();
+            self.active.line_images.clear();
             let line = self.active.buffer.line_index_at_byte(self.point());
             // A refresh keeps the view where the user left it: restoring point's
             // line must not scroll back to point (they may have wheel-scrolled
@@ -96,6 +108,8 @@ impl Editor {
             self.active.scroll_offset = px(f32::from(scroll).clamp(0.0, max.max(0.0)));
             self.active.modified = false;
             self.render_redirect = None;
+            let id = self.active.id;
+            self.mux_host_on_doc_replaced(id);
         } else if let Some(idx) = self.inactive_index(&name) {
             // Shown in a non-selected pane: rebuild that inactive buffer in place,
             // keeping the viewing pane's cursor on the same line (clamped).
@@ -112,6 +126,7 @@ impl Editor {
             doc.reset_undo(); // see the active branch above
             doc.line_faces = faces;
             doc.line_icons.clear();
+            doc.line_images.clear();
             doc.overlays = Overlays::default();
             doc.modified = false;
             doc.special = Some(mode);
@@ -121,10 +136,15 @@ impl Editor {
             for pane in self.panes.iter_mut().filter(|p| p.buffer == name) {
                 pane.point = offset.min(new_len);
             }
+            let doc_id = self.inactive[idx].id;
             self.render_redirect = Some(name);
+            self.mux_host_on_doc_replaced(doc_id);
             cx.notify();
+        } else {
+            // Not shown anywhere -> suppress subsequent decoration/image commands
+            // in this same Scheme batch so they don't land on the active buffer.
+            self.script_batch_stale = true;
         }
-        // Not shown anywhere → nothing to refresh passively.
     }
 
     /// Append `text` to the end of buffer `name` (creating it if needed) and
@@ -146,6 +166,7 @@ impl Editor {
                 .iter()
                 .any(|p| p.buffer == name && p.id != self.selected_pane);
             if let Some(doc) = self.inactive_doc_mut(&name).filter(|_| shown_elsewhere) {
+                let doc_id = doc.id;
                 let end = doc.buffer.len();
                 doc.buffer.replace(end..end, &text);
                 let (new_end, line_count) = (doc.buffer.len(), doc.buffer.line_count());
@@ -160,6 +181,7 @@ impl Editor {
                         pane.scroll = px((content_h - f32::from(b.size.height)).max(0.0));
                     }
                 }
+                self.mux_host_on_text_edit(doc_id, end, end, "", &text);
                 cx.notify();
                 return;
             }
@@ -171,6 +193,8 @@ impl Editor {
         }
         let end = self.active.buffer.len();
         self.active.buffer.replace(end..end, &text);
+        let id = self.active.id;
+        self.mux_host_on_text_edit(id, end, end, "", &text);
         self.lines.clear();
         let new_end = self.active.buffer.len();
         self.move_to(new_end, cx);
@@ -277,9 +301,11 @@ impl Editor {
     /// Make `doc` the active buffer, moving the current one to the back of the
     /// inactive list. Only the swap: callers parse, run hooks, and notify.
     pub(in crate::editor) fn switch_to_doc(&mut self, doc: Document) {
+        let new_id = doc.id;
         let current = self.snapshot_active();
         self.inactive.push(current);
         self.install_active(doc);
+        self.mux_host_on_buffer_added(new_id);
     }
 
     /// Borrow the rope buffer named `name` — the active buffer or any inactive

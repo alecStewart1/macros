@@ -17,9 +17,11 @@ use super::*;
 const SYNC_HOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Returns `true` when `name` looks like a special buffer (`*scratch*`,
-/// `*Messages*`, etc.) — i.e. it starts and ends with `*`.
+/// `*Messages*`, or a remote `host:*magit*`) — i.e. the unprefixed name starts
+/// and ends with `*`.
 fn is_special_buffer_name(name: &str) -> bool {
-    name.starts_with('*') && name.ends_with('*') && name.len() > 1
+    let bare = name.split_once(':').map_or(name, |(_, r)| r);
+    bare.starts_with('*') && bare.ends_with('*') && bare.len() > 1
 }
 
 /// Does killing `doc` need a confirm? Emacs semantics: only a FILE-VISITING
@@ -28,7 +30,10 @@ fn is_special_buffer_name(name: &str) -> bool {
 /// A modified grid counts even without a file (a workbook's sheet, an imported
 /// table): killing it loses the edits.
 fn doc_needs_kill_confirm(doc: &Document) -> bool {
-    doc.modified && (doc.path.is_some() || doc.grid.is_some())
+    doc.modified
+        && (doc.path.is_some()
+            || doc.grid.is_some()
+            || (doc.remote.is_some() && !is_special_buffer_name(&doc.name)))
 }
 
 /// What an `edit-file-text` read was based on.
