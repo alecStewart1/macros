@@ -229,6 +229,7 @@ const OPTIONS: &[OptionSpec] = &[
     flag("scroll-bar", true),
     flag("mode-line", false),
     flag("buffer-header", true),
+    flag("buffer-dropdown", true),
     flag("diagnostics-gutter", true),
     flag("magit-gutter", true),
     float("magit-gutter-width", 2.0, Some(1.0), Some(8.0)),
@@ -608,6 +609,8 @@ impl Settings {
         /// Show each buffer card's title header bar (carrying mode-line info
         /// and split/collapse/close action icons). On by default.
         buffer_header: bool("buffer-header");
+        /// Show the built-in "Buffers" dropdown in the title bar. On by default.
+        buffer_dropdown: bool("buffer-dropdown");
         /// Per-major-mode soft-wrap toggle (`word-wrap[:<mode>]`).
         word_wrap_for: bool_per_mode("word-wrap");
         /// Show colored LSP diagnostic dots in the line-number gutter.
@@ -797,6 +800,7 @@ mod tests {
         assert!(s.scroll_bar());
         assert!(!s.mode_line());
         assert!(s.buffer_header());
+        assert!(s.buffer_dropdown());
         assert!(s.word_wrap_for(None));
         assert!(s.diagnostics_gutter());
         assert!(s.magit_gutter());
