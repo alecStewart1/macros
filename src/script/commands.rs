@@ -1347,12 +1347,15 @@ impl EditorCommand {
                 | SwitchToBufferNamed(_)
                 | KillBufferNamed(_)
                 | MultiplexerOpenRemoteBuffer { .. }
+                | MultiplexerOpenRemoteFile { .. }
                 | NextBuffer
                 | PreviousBuffer
                 | SelectWindow(_)
                 | OpenFileOtherWindow(_)
                 | FindFileOtherWindow(_)
                 | SwitchToBufferOtherWindow(_)
+                | NewWindowBelow
+                | NewWindowRight
                 | KillBuffer
                 | KillBufferAndWindow
                 | WindmoveLeft
@@ -1366,6 +1369,11 @@ impl EditorCommand {
                 | OtherWindow
                 | DeleteWindow
                 | SetSpecialMode(_)
+                | EnterMacrosSteel
+                | ListMessages
+                | ListLspLog
+                | McpServerInfo
+                | LspGoto { .. }
                 | RestoreFileBuffers(_)
                 | SetWindowLayout(_)
                 | AppendToBuffer { .. }
@@ -1376,7 +1384,10 @@ impl EditorCommand {
                 | TerminalCopyLastOutput
                 | TerminalSearch
                 | HexFindFile(_)
-        ) || matches!(self, RenderBuffer { quiet: false, .. })
+        ) || matches!(
+            self,
+            RenderBuffer { quiet: false, .. } | GridOp(sheets::grid::cmd::GridOp::OpenSheet(_))
+        )
     }
 }
 
