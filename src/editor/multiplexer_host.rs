@@ -2362,6 +2362,9 @@ impl Editor {
             return;
         };
         let name = doc.name.clone();
+        // Shared clamp with the daemon (src/multiplexer/mod.rs): a remote
+        // peer's resize request must never reach `Grid::resize` unbounded.
+        let (cols, rows) = crate::multiplexer::clamp_peer_term_resize(cols, rows);
         let target_size = {
             let mut sync = host.sync.lock().unwrap();
             if !sync.is_buffer_allowed(doc) {
@@ -2369,25 +2372,23 @@ impl Editor {
             }
             let policy = sync.resize_policy;
             let state = sync.buf_state(buf_id);
-            state
-                .term_client_sizes
-                .insert(client_id, (cols.max(1), rows.max(1)));
+            state.term_client_sizes.insert(client_id, (cols, rows));
             match policy {
                 TerminalResizePolicy::Host => None,
-                TerminalResizePolicy::Active => Some((cols.max(1), rows.max(1))),
+                TerminalResizePolicy::Active => Some((cols, rows)),
                 TerminalResizePolicy::Smallest => {
                     let min_c = state
                         .term_client_sizes
                         .values()
                         .map(|&(c, _)| c)
                         .min()
-                        .unwrap_or(cols.max(1));
+                        .unwrap_or(cols);
                     let min_r = state
                         .term_client_sizes
                         .values()
                         .map(|&(_, r)| r)
                         .min()
-                        .unwrap_or(rows.max(1));
+                        .unwrap_or(rows);
                     Some((min_c, min_r))
                 }
             }

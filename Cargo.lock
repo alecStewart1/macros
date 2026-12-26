@@ -5075,6 +5075,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "rcgen",
  "regex",
+ "ring",
  "ropey",
  "rusqlite",
  "rustc-hash 2.1.5",
