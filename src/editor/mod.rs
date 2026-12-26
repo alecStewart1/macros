@@ -985,7 +985,15 @@ pub struct Editor {
     /// seeded with [`default_mode_line_format`] so the bar works pre-Scheme.
     mode_line_format: Vec<MlSeg>,
 
-    // --- Windows (split panes) ---
+    // --- Windows (split panes) & workspace tabs ---
+    /// Ordered title-bar workspace tabs. The active slot (`active_workspace_idx`)
+    /// is mirrored live in `panes`/`layout`/`selected_pane`/`last_pane`/`next_pane_id`;
+    /// inactive slots store their saved pane layouts while switched away.
+    workspace_tabs: Vec<WorkspaceTab>,
+    /// Index into `workspace_tabs` of the currently displayed workspace.
+    active_workspace_idx: usize,
+    /// Monotonic id generator for workspace tabs.
+    next_workspace_id: u64,
     /// All window panes (the selected one is the live view onto the buffer).
     panes: Vec<Pane>,
     /// The split layout tree over `panes`.
@@ -998,6 +1006,14 @@ pub struct Editor {
     next_pane_id: usize,
     /// Each pane's last painted screen bounds, for click-to-focus routing.
     pane_bounds: Vec<(usize, Bounds<Pixels>)>,
+    /// Each pane card's full painted screen bounds (including header and
+    /// borders), updated during paint for pane drag-and-drop hit testing.
+    pane_card_bounds: std::rc::Rc<std::cell::RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    /// Pane whose buffer-title pill is currently hovered (swaps the tab icon
+    /// to the 4-way move arrows icon and reveals the hover pill).
+    hovered_pane_title: Option<usize>,
+    /// Active (or pending) buffer-title drag to move and split onto another pane.
+    pane_drag: Option<PaneDrag>,
     /// The completion popup's last painted geometry (selected pane only), for
     /// mapping a click to a candidate row. `None` when no popup is showing.
     completion_popup_hit: Option<PopupHit>,
@@ -1127,7 +1143,9 @@ pub(crate) use titlebar_menu::{
     BUFFER_SWITCHER_ROW_HEIGHT, BUFFER_SWITCHER_SEARCH_HEIGHT, BufferSwitcherState,
     buffer_switcher_max_viewport_height,
 };
-pub use titlebar_menu::{BufferSwitcherHostStatus, BufferSwitcherView, TitlebarTab};
+pub use titlebar_menu::{
+    BufferSwitcherHostStatus, BufferSwitcherView, TitlebarTab, TitlebarTabTarget,
+};
 
 /// A message from an async worker (HTTP stream, socket, …): one output line,
 /// or the stream closing.
@@ -1180,10 +1198,41 @@ fn coalesce_inserts(commands: Vec<EditorCommand>) -> Vec<EditorCommand> {
 /// An in-progress divider drag: which split (by path from the layout root) and
 /// its axis ([`SplitAxis::Vertical`] = the divider is horizontal / stacked
 /// split).
+/// Saved layout snapshot for one title-bar workspace tab.
+struct WorkspaceTab {
+    id: u64,
+    panes: Vec<Pane>,
+    layout: WindowLayout,
+    selected_pane: usize,
+    last_pane: Option<usize>,
+    next_pane_id: usize,
+}
+
 #[derive(Clone)]
 struct ResizeDrag {
     path: Vec<Child>,
     axis: SplitAxis,
+}
+
+/// Which edge of a target pane card a dragged buffer will split onto on drop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DropZone {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// State of an in-progress drag initiated from a pane's buffer-title pill.
+#[derive(Clone, Debug)]
+pub(super) struct PaneDrag {
+    pub(super) source_pane: usize,
+    pub(super) origin: Point<Pixels>,
+    pub(super) cursor: Point<Pixels>,
+    /// Becomes `true` once the pointer moves past click slop.
+    pub(super) active: bool,
+    /// Target pane card and edge currently under the cursor, if any.
+    pub(super) target: Option<(usize, DropZone)>,
 }
 
 /// One window pane: a view onto a buffer with its own point, scroll, and
@@ -1777,12 +1826,25 @@ impl Editor {
             ),
             mode_line_slots: HashMap::new(),
             mode_line_format: default_mode_line_format(),
+            workspace_tabs: vec![WorkspaceTab {
+                id: 1,
+                panes: Vec::new(),
+                layout: WindowLayout::Leaf(0),
+                selected_pane: 0,
+                last_pane: None,
+                next_pane_id: 1,
+            }],
+            active_workspace_idx: 0,
+            next_workspace_id: 2,
             panes: vec![Pane::new(0, "*scratch*".to_string(), 0, px(0.))],
             layout: WindowLayout::Leaf(0),
             selected_pane: 0,
             last_pane: None,
             next_pane_id: 1,
             pane_bounds: Vec::new(),
+            pane_card_bounds: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+            hovered_pane_title: None,
+            pane_drag: None,
             completion_popup_hit: None,
             fold_hitboxes: Vec::new(),
             resizing: None,

@@ -55,6 +55,33 @@ pub(super) enum WindowLayout {
     },
 }
 
+/// Determine which edge (`Left`, `Right`, `Top`, or `Bottom`) of `bounds` is
+/// closest to `pos` in normalized `[0, 1] × [0, 1]` coordinates so tall narrow
+/// and wide short panes split evenly across all four directions.
+pub(super) fn drop_zone_for_point(bounds: Bounds<Pixels>, pos: Point<Pixels>) -> DropZone {
+    let w = f32::from(bounds.size.width).max(1.0);
+    let h = f32::from(bounds.size.height).max(1.0);
+    let nx = ((f32::from(pos.x) - f32::from(bounds.left())) / w).clamp(0.0, 1.0);
+    let ny = ((f32::from(pos.y) - f32::from(bounds.top())) / h).clamp(0.0, 1.0);
+    let d_left = nx;
+    let d_right = 1.0 - nx;
+    let d_top = ny;
+    let d_bottom = 1.0 - ny;
+    let min_x = d_left.min(d_right);
+    let min_y = d_top.min(d_bottom);
+    if min_x <= min_y {
+        if d_left <= d_right {
+            DropZone::Left
+        } else {
+            DropZone::Right
+        }
+    } else if d_top <= d_bottom {
+        DropZone::Top
+    } else {
+        DropZone::Bottom
+    }
+}
+
 /// Bounding box of a set of rects, or `None` if empty.
 pub(super) fn union_bounds(rects: &[Bounds<Pixels>]) -> Option<Bounds<Pixels>> {
     let first = *rects.first()?;
@@ -213,15 +240,42 @@ impl WindowLayout {
         new_id: usize,
         split_ratio: f32,
     ) -> WindowLayout {
+        self.split_with_side(target, axis, new_id, false, split_ratio)
+    }
+
+    /// Replace the leaf for `target` with a split of `target` and `new_id`,
+    /// placing `new_id` in child `a` (left/top) when `new_first` is `true`, or
+    /// child `b` (right/bottom) when `false`.
+    pub(super) fn split_with_side(
+        self,
+        target: usize,
+        axis: SplitAxis,
+        new_id: usize,
+        new_first: bool,
+        split_ratio: f32,
+    ) -> WindowLayout {
         let default_ratio = ((split_ratio - 0.5).abs() > 1e-4).then_some(split_ratio);
         match self {
-            WindowLayout::Leaf(id) if id == target => WindowLayout::Split {
-                axis,
-                ratio: split_ratio,
-                default_ratio,
-                a: Box::new(WindowLayout::Leaf(id)),
-                b: Box::new(WindowLayout::Leaf(new_id)),
-            },
+            WindowLayout::Leaf(id) if id == target => {
+                let (a, b) = if new_first {
+                    (
+                        Box::new(WindowLayout::Leaf(new_id)),
+                        Box::new(WindowLayout::Leaf(id)),
+                    )
+                } else {
+                    (
+                        Box::new(WindowLayout::Leaf(id)),
+                        Box::new(WindowLayout::Leaf(new_id)),
+                    )
+                };
+                WindowLayout::Split {
+                    axis,
+                    ratio: split_ratio,
+                    default_ratio,
+                    a,
+                    b,
+                }
+            }
             WindowLayout::Leaf(id) => WindowLayout::Leaf(id),
             WindowLayout::Split {
                 axis: own,
@@ -233,10 +287,34 @@ impl WindowLayout {
                 axis: own,
                 ratio,
                 default_ratio,
-                a: Box::new(a.split(target, axis, new_id, split_ratio)),
-                b: Box::new(b.split(target, axis, new_id, split_ratio)),
+                a: Box::new(a.split_with_side(target, axis, new_id, new_first, split_ratio)),
+                b: Box::new(b.split_with_side(target, axis, new_id, new_first, split_ratio)),
             },
         }
+    }
+
+    /// Move existing leaf `source` out of its current split and insert it as a
+    /// 50/50 split on the `zone` edge of `target`. No-op if `source == target`
+    /// or either leaf is missing.
+    pub(super) fn move_to_split(
+        self,
+        source: usize,
+        target: usize,
+        zone: DropZone,
+    ) -> WindowLayout {
+        if source == target || !self.contains(source) || !self.contains(target) {
+            return self;
+        }
+        let Some(without_source) = self.remove(source) else {
+            return WindowLayout::Leaf(source);
+        };
+        let (axis, new_first) = match zone {
+            DropZone::Left => (SplitAxis::Horizontal, true),
+            DropZone::Right => (SplitAxis::Horizontal, false),
+            DropZone::Top => (SplitAxis::Vertical, true),
+            DropZone::Bottom => (SplitAxis::Vertical, false),
+        };
+        without_source.split_with_side(target, axis, source, new_first, 0.5)
     }
 
     /// Remove the leaf `id`, collapsing its parent split to the sibling. `None`
@@ -449,18 +527,339 @@ impl Editor {
         }
     }
 
-    /// Update every pane's current buffer and history after a buffer rename.
+    /// Whether `name` is an interactive command that creates a new terminal.
+    pub(super) fn is_new_term_command(name: &str) -> bool {
+        matches!(name.trim(), "term" | "ansi-term" | "multiplexer-term")
+    }
+
+    /// Whether the selected pane currently holds a disposable empty placeholder
+    /// buffer (such as the blank `[No Name]` created by a fresh workspace tab,
+    /// or the `*welcome*` splash when it is the sole window) that should be
+    /// reused in place rather than kept beside a new right-hand split.
+    fn is_reusable_empty_pane(&self) -> bool {
+        let doc = &self.active;
+        if self.panes.len() == 1 && doc.name == "*welcome*" {
+            return true;
+        }
+        doc.path.is_none()
+            && doc.special.is_none()
+            && doc.remote.is_none()
+            && !doc.modified
+            && doc.buffer.len() == 0
+            && (doc.name == "[No Name]" || doc.name.starts_with("[No Name]<"))
+    }
+
+    /// Split the selected pane horizontally (new panel to the right), mark its
+    /// cloned buffer ephemeral so it doesn't pollute history, and focus the new
+    /// right-hand pane — unless the current pane is a reusable empty placeholder.
+    pub(super) fn split_right_for_minibuffer_open(&mut self, cx: &mut Context<Self>) {
+        if self.is_reusable_empty_pane() {
+            return;
+        }
+        let new_id = self.next_pane_id;
+        self.split_window(SplitAxis::Horizontal, cx);
+        self.mark_pane_ephemeral(new_id);
+        self.select_pane(new_id, cx);
+    }
+
+    /// Prepare the target pane before opening or creating a file from the
+    /// minibuffer or Helm:
+    /// - If a pane in the current workspace already displays that file, focus
+    ///   that pane rather than duplicating it.
+    /// - If `input` resolves to a directory, leave panes unchanged.
+    /// - Otherwise split to the right (reusing an empty placeholder pane if
+    ///   active) so the file opens in a new panel on the right by default.
+    pub(super) fn prepare_right_split_for_file(&mut self, input: &str, cx: &mut Context<Self>) {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let path = std::path::PathBuf::from(expand_path(trimmed));
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        let path = crate::remote::canonical(&path).unwrap_or(path);
+        if path.is_dir() {
+            return;
+        }
+        let identity = super::buffers::file_identity(&path);
+        let existing_pane = self
+            .docs()
+            .find(|d| {
+                d.path
+                    .as_deref()
+                    .is_some_and(|p| super::buffers::file_identity(p) == identity)
+            })
+            .and_then(|d| self.panes.iter().find(|p| p.buffer == d.name).map(|p| p.id));
+        if let Some(pane_id) = existing_pane {
+            self.select_pane(pane_id, cx);
+            return;
+        }
+        self.split_right_for_minibuffer_open(cx);
+    }
+
+    /// Update every pane's current buffer and history after a buffer rename
+    /// (across both the active workspace and all inactive workspace tabs).
     pub(super) fn rename_pane_buffers(&mut self, old: &str, new: &str) {
         for pane in &mut self.panes {
             pane.rename_buffer(old, new);
         }
+        for (idx, ws) in self.workspace_tabs.iter_mut().enumerate() {
+            if idx != self.active_workspace_idx {
+                for pane in &mut ws.panes {
+                    pane.rename_buffer(old, new);
+                }
+            }
+        }
     }
 
-    /// Remove a killed buffer from every pane's recent-buffer history.
+    /// Remove a killed buffer from every pane's recent-buffer history (and
+    /// repair any inactive workspace pane that was displaying the killed buffer).
     pub(super) fn forget_pane_history(&mut self, name: &str) {
         for pane in &mut self.panes {
             pane.forget_history(name);
         }
+        let fallback = if self.active.name != name {
+            self.active.name.clone()
+        } else {
+            "*scratch*".to_string()
+        };
+        for (idx, ws) in self.workspace_tabs.iter_mut().enumerate() {
+            if idx != self.active_workspace_idx {
+                for pane in &mut ws.panes {
+                    pane.forget_history(name);
+                    if pane.buffer == name {
+                        let replacement = pane
+                            .history
+                            .iter()
+                            .rev()
+                            .find(|h| h.as_str() != name)
+                            .cloned()
+                            .unwrap_or_else(|| fallback.clone());
+                        pane.buffer = replacement;
+                        pane.point = 0;
+                        pane.scroll = px(0.);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Snapshot live pane/layout state into the active workspace tab slot and
+    /// load `target_idx`'s layout as the live view.
+    fn swap_workspace_tab_state(&mut self, target_idx: usize) {
+        if target_idx == self.active_workspace_idx || target_idx >= self.workspace_tabs.len() {
+            return;
+        }
+        self.save_selected_pane();
+        let cur = self.active_workspace_idx;
+        let saved_panes = std::mem::take(&mut self.panes);
+        let saved_layout = std::mem::replace(&mut self.layout, WindowLayout::Leaf(0));
+        let saved_selected = self.selected_pane;
+        let saved_last = self.last_pane;
+        let saved_next = self.next_pane_id;
+        self.workspace_tabs[cur].panes = saved_panes;
+        self.workspace_tabs[cur].layout = saved_layout;
+        self.workspace_tabs[cur].selected_pane = saved_selected;
+        self.workspace_tabs[cur].last_pane = saved_last;
+        self.workspace_tabs[cur].next_pane_id = saved_next;
+
+        self.panes = std::mem::take(&mut self.workspace_tabs[target_idx].panes);
+        self.layout = std::mem::replace(
+            &mut self.workspace_tabs[target_idx].layout,
+            WindowLayout::Leaf(0),
+        );
+        self.selected_pane = self.workspace_tabs[target_idx].selected_pane;
+        self.last_pane = self.workspace_tabs[target_idx].last_pane;
+        self.next_pane_id = self.workspace_tabs[target_idx].next_pane_id;
+        self.active_workspace_idx = target_idx;
+        self.pane_bounds.clear();
+        self.pane_card_bounds.borrow_mut().clear();
+        self.pane_drag = None;
+        self.hovered_pane_title = None;
+    }
+
+    /// Restore `self.active` to match the currently selected pane's buffer,
+    /// point, and scroll after switching workspace tabs.
+    fn sync_active_buffer_to_selected_pane(&mut self, cx: &mut Context<Self>) {
+        let target_buffer = self
+            .pane(self.selected_pane)
+            .map(|p| p.buffer.clone())
+            .unwrap_or_default();
+        let restore = self.pane(self.selected_pane).map(|p| (p.point, p.scroll));
+        if !target_buffer.is_empty() && target_buffer != self.active.name {
+            if self.has_buffer(&target_buffer) {
+                self.switch_to_buffer_ex(&target_buffer, false, cx);
+            } else {
+                let fallback = self.active.name.clone();
+                let selected = self.selected_pane;
+                if let Some(pane) = self.panes.iter_mut().find(|p| p.id == selected) {
+                    pane.buffer = fallback;
+                }
+            }
+        }
+        if let Some((point, scroll)) = restore {
+            let point = crate::script::snap_byte(self.active.buffer.rope(), point);
+            self.move_to(point, cx);
+            self.active.scroll_offset = scroll;
+        }
+    }
+
+    /// Create a fresh title-bar workspace tab (`+` button on the top right of
+    /// the title bar) with a new empty buffer so the user can start a separate
+    /// workspace layout.
+    pub fn new_workspace_tab(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.buffer_switcher_fold_menu();
+        self.save_selected_pane();
+        let cur = self.active_workspace_idx;
+        self.workspace_tabs[cur].panes = std::mem::take(&mut self.panes);
+        self.workspace_tabs[cur].layout =
+            std::mem::replace(&mut self.layout, WindowLayout::Leaf(0));
+        self.workspace_tabs[cur].selected_pane = self.selected_pane;
+        self.workspace_tabs[cur].last_pane = self.last_pane;
+        self.workspace_tabs[cur].next_pane_id = self.next_pane_id;
+
+        let mut n = 1;
+        let name = loop {
+            let candidate = if n == 1 {
+                "[No Name]".to_string()
+            } else {
+                format!("[No Name]<{n}>")
+            };
+            if !self.has_buffer(&candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+
+        let id = self.next_workspace_id;
+        self.next_workspace_id += 1;
+        self.workspace_tabs.push(WorkspaceTab {
+            id,
+            panes: Vec::new(),
+            layout: WindowLayout::Leaf(0),
+            selected_pane: 0,
+            last_pane: None,
+            next_pane_id: 1,
+        });
+        self.active_workspace_idx = self.workspace_tabs.len() - 1;
+        self.panes = vec![Pane::new(0, name.clone(), 0, px(0.))];
+        self.mark_pane_ephemeral(0);
+        self.layout = WindowLayout::Leaf(0);
+        self.selected_pane = 0;
+        self.last_pane = None;
+        self.next_pane_id = 1;
+        self.pane_bounds.clear();
+        self.pane_card_bounds.borrow_mut().clear();
+        self.pane_drag = None;
+        self.hovered_pane_title = None;
+        self.switch_to_doc(make_document(name, None, ""));
+        cx.notify();
+    }
+
+    /// Switch to the workspace tab with id `tab_id`, restoring its entire
+    /// split-pane layout and focused buffer.
+    pub fn switch_workspace_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.buffer_switcher_fold_menu();
+        let Some(target_idx) = self.workspace_tabs.iter().position(|w| w.id == tab_id) else {
+            return;
+        };
+        if target_idx == self.active_workspace_idx {
+            return;
+        }
+        self.swap_workspace_tab_state(target_idx);
+        self.sync_active_buffer_to_selected_pane(cx);
+        cx.notify();
+    }
+
+    /// Switch to workspace tab `tab_id` (if not already active) and focus
+    /// `pane_id` inside it (invoked when clicking a buffer row in a tab's hover
+    /// popover).
+    pub fn activate_workspace_pane(&mut self, tab_id: u64, pane_id: usize, cx: &mut Context<Self>) {
+        self.switch_workspace_tab(tab_id, cx);
+        if self.pane(pane_id).is_some() {
+            self.select_pane(pane_id, cx);
+        }
+    }
+
+    /// Close workspace tab `tab_id`, killing the buffers exclusive to it. When
+    /// multiple workspace tabs exist, removes that workspace tab and switches to
+    /// an adjacent one; when only one workspace tab remains, closes its active
+    /// buffer cleanly.
+    pub fn close_workspace_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.buffer_switcher_fold_menu();
+        let Some(idx) = self.workspace_tabs.iter().position(|w| w.id == tab_id) else {
+            return;
+        };
+        if self.workspace_tabs.len() <= 1 {
+            let name = self.active.name.clone();
+            self.kill_buffer_named_confirming(&name, cx);
+            return;
+        }
+        // Gather buffers displayed in the closing workspace that are not shown
+        // in any other workspace tab.
+        let closing_buffers: Vec<String> = {
+            let panes = if idx == self.active_workspace_idx {
+                &self.panes
+            } else {
+                &self.workspace_tabs[idx].panes
+            };
+            let mut names = Vec::new();
+            for p in panes {
+                if !names.contains(&p.buffer) {
+                    names.push(p.buffer.clone());
+                }
+            }
+            names
+        };
+        let other_buffers: std::collections::HashSet<String> = self
+            .workspace_tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != idx)
+            .flat_map(|(i, ws)| {
+                let panes = if i == self.active_workspace_idx {
+                    &self.panes
+                } else {
+                    &ws.panes
+                };
+                panes.iter().map(|p| p.buffer.clone())
+            })
+            .collect();
+        let exclusive: Vec<String> = closing_buffers
+            .into_iter()
+            .filter(|b| !other_buffers.contains(b))
+            .collect();
+
+        // Guard any unsaved file/grid buffer before dropping the workspace tab.
+        for name in &exclusive {
+            if self.doc(name).is_some_and(|d| {
+                !buffers::is_terminal_doc(d) && d.modified && (d.path.is_some() || d.grid.is_some())
+            }) {
+                self.switch_workspace_tab(tab_id, cx);
+                self.kill_buffer_named_confirming(name, cx);
+                return;
+            }
+        }
+
+        if idx == self.active_workspace_idx {
+            let neighbor = if idx > 0 { idx - 1 } else { 1 };
+            self.swap_workspace_tab_state(neighbor);
+            self.sync_active_buffer_to_selected_pane(cx);
+        }
+        self.workspace_tabs.remove(idx);
+        if idx < self.active_workspace_idx {
+            self.active_workspace_idx -= 1;
+        }
+        for name in exclusive {
+            if name != "*scratch*" && self.has_buffer(&name) {
+                self.kill_buffer_named(&name, cx);
+            }
+        }
+        cx.notify();
     }
 
     /// Most recent live buffer previously displayed in `pane_id` that is not
@@ -626,6 +1025,50 @@ impl Editor {
             .iter()
             .find(|(id, b)| b.contains(&pos) && self.panes.iter().any(|p| p.id == *id))
             .map(|(id, _)| *id)
+    }
+
+    /// Hit-test a dragged buffer at window coordinate `pos` against all other
+    /// live pane cards, returning the target pane id and split edge.
+    pub(super) fn pane_drag_target_at(
+        &self,
+        source_pane: usize,
+        pos: Point<Pixels>,
+    ) -> Option<(usize, DropZone)> {
+        let card_bounds = self.pane_card_bounds.borrow();
+        if let Some((&id, &bounds)) = card_bounds.iter().find(|&(&id, b)| {
+            id != source_pane && b.contains(&pos) && self.panes.iter().any(|p| p.id == id)
+        }) {
+            return Some((id, drop_zone_for_point(bounds, pos)));
+        }
+        drop(card_bounds);
+        // Fallback for headless tests that populate `pane_bounds` directly.
+        self.pane_bounds
+            .iter()
+            .find(|(id, b)| {
+                *id != source_pane && b.contains(&pos) && self.panes.iter().any(|p| p.id == *id)
+            })
+            .map(|&(id, bounds)| (id, drop_zone_for_point(bounds, pos)))
+    }
+
+    /// Move `source_pane` to split `target_pane` along `zone` (left/right/top/bottom)
+    /// and keep focus on `source_pane`.
+    pub(super) fn move_pane_to_split(
+        &mut self,
+        source_pane: usize,
+        target_pane: usize,
+        zone: DropZone,
+        cx: &mut Context<Self>,
+    ) {
+        if source_pane == target_pane
+            || self.pane(source_pane).is_none()
+            || self.pane(target_pane).is_none()
+        {
+            return;
+        }
+        let layout = std::mem::replace(&mut self.layout, WindowLayout::Leaf(source_pane));
+        self.layout = layout.move_to_split(source_pane, target_pane, zone);
+        self.select_pane(source_pane, cx);
+        cx.notify();
     }
 
     /// Save the live point/scroll into the selected pane before leaving it.
@@ -895,6 +1338,17 @@ impl Editor {
         }
         self.panes.retain(|p| p.id != removed);
         self.pane_bounds.retain(|(id, _)| *id != removed);
+        self.pane_card_bounds.borrow_mut().remove(&removed);
+        if self.hovered_pane_title == Some(removed) {
+            self.hovered_pane_title = None;
+        }
+        if self
+            .pane_drag
+            .as_ref()
+            .is_some_and(|d| d.source_pane == removed)
+        {
+            self.pane_drag = None;
+        }
         self.select_pane(neighbor, cx);
     }
 
@@ -903,6 +1357,13 @@ impl Editor {
         self.save_selected_pane();
         let keep = self.selected_pane;
         self.panes.retain(|p| p.id == keep);
+        self.pane_card_bounds
+            .borrow_mut()
+            .retain(|&id, _| id == keep);
+        if self.hovered_pane_title != Some(keep) {
+            self.hovered_pane_title = None;
+        }
+        self.pane_drag = None;
         self.layout = WindowLayout::Leaf(keep);
         cx.notify();
     }
@@ -972,37 +1433,22 @@ impl Editor {
         self.delete_other_windows(cx);
     }
 
-    /// Close `pane_id`'s current buffer:
+    /// Close `pane_id`'s current buffer (always killing the buffer, never just
+    /// hiding it):
     /// - When it is the sole window, kill the buffer (falling back to this
     ///   pane's previous buffer, global MRU, or `*scratch*`).
     /// - When other panes remain and this pane has another live, recently-used
-    ///   buffer not already shown in another pane, return this pane to that
-    ///   buffer and keep the split open (killing the closed buffer only if no
-    ///   other pane displays it).
-    /// - Otherwise (no other recently-used buffer in this pane), collapse the
-    ///   split (also killing the buffer if no other pane displays it).
+    ///   buffer not already shown in another pane, kill the buffer and return
+    ///   this pane to that previous buffer (keeping the split open).
+    /// - Otherwise, kill the buffer and collapse the split pane.
     fn pane_header_close(&mut self, pane_id: usize, cx: &mut Context<Self>) {
         self.select_pane(pane_id, cx);
         if self.layout.leaves().len() < 2 {
             self.kill_buffer(cx);
             return;
         }
-        let current = self.active.name.clone();
-        let shown_in_other_pane = self
-            .panes
-            .iter()
-            .any(|p| p.id != pane_id && p.buffer == current);
-        if let Some(prev) = self.pane_previous_buffer(pane_id) {
-            if shown_in_other_pane {
-                self.switch_to_buffer(&prev, cx);
-                if let Some(pane) = self.panes.iter_mut().find(|p| p.id == pane_id) {
-                    pane.forget_history(&current);
-                }
-            } else {
-                self.kill_buffer(cx);
-            }
-        } else if shown_in_other_pane {
-            self.delete_window(cx);
+        if self.pane_previous_buffer(pane_id).is_some() {
+            self.kill_buffer(cx);
         } else {
             self.kill_buffer_and_window(cx);
         }
@@ -1033,7 +1479,7 @@ impl Editor {
 
         let segments = self.pane_mode_line_segments(pane_id);
         let mut title_row = div()
-            .flex_1()
+            .flex_initial()
             .min_w_0()
             .flex()
             .flex_row()
@@ -1158,32 +1604,120 @@ impl Editor {
                 Self::pane_header_close,
             ));
 
+        let is_dragging_this = self
+            .pane_drag
+            .as_ref()
+            .is_some_and(|d| d.source_pane == pane_id);
+        let is_active_drag_this = self
+            .pane_drag
+            .as_ref()
+            .is_some_and(|d| d.active && d.source_pane == pane_id);
+        let show_move_pill = is_dragging_this
+            || (self.pane_drag.is_none() && self.hovered_pane_title == Some(pane_id));
+        let pill_bg = foreground.opacity(if dark { 0.13 } else { 0.08 });
+        let pill_border = foreground.opacity(if dark { 0.09 } else { 0.10 });
+        let move_icon_fg = foreground.opacity(0.88);
+
+        let icon_slot = div()
+            .size(px(22.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(if show_move_pill {
+                gpui::svg()
+                    .path("icons/move.svg")
+                    .size(px(15.))
+                    .text_color(move_icon_fg)
+                    .into_any_element()
+            } else {
+                crate::tab_icons::render_tab_icon(pane_icon, 22., pane_dimmed)
+            });
+
+        let mut title_pill = div()
+            .id(("pane-title-drag", pane_id))
+            .flex_initial()
+            .min_w_0()
+            .max_w_full()
+            .h(px(24.))
+            .pl(px(2.))
+            .pr(px(8.))
+            .rounded_full()
+            .border_1()
+            .border_color(if show_move_pill {
+                pill_border
+            } else {
+                gpui::transparent_black()
+            })
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .cursor(if is_active_drag_this {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::OpenHand
+            })
+            .on_hover(cx.listener(move |this, &hovered, _window, cx| {
+                let next = if hovered {
+                    Some(pane_id)
+                } else if this.hovered_pane_title == Some(pane_id) {
+                    None
+                } else {
+                    return;
+                };
+                if this.hovered_pane_title != next {
+                    this.hovered_pane_title = next;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                    this.select_pane(pane_id, cx);
+                    this.pane_drag = Some(PaneDrag {
+                        source_pane: pane_id,
+                        origin: ev.position,
+                        cursor: ev.position,
+                        active: false,
+                        target: None,
+                    });
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .child(icon_slot)
+            .child(title_row);
+        if show_move_pill {
+            title_pill = title_pill.bg(pill_bg);
+        }
+
         let left_group = div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.))
-            .child(crate::tab_icons::render_tab_icon(
-                pane_icon,
-                22.,
-                pane_dimmed,
-            ))
-            .child(title_row);
+            .child(title_pill);
+
+        let is_any_dragging = self.pane_drag.as_ref().is_some_and(|d| d.active);
 
         div()
             .h(px(34.))
             .w_full()
             .flex_none()
-            .pl(px(7.))
+            .pl(px(6.))
             .pr(px(10.))
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .gap(px(8.))
-            .cursor(CursorStyle::Arrow)
+            .cursor(if is_any_dragging {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::Arrow
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _ev, _window, cx| {
@@ -1194,6 +1728,68 @@ impl Editor {
             .child(left_group)
             .child(actions)
             .into_any_element()
+    }
+
+    /// Floating ghost pill following the cursor while dragging a buffer title
+    /// to move/split it onto another pane.
+    pub(super) fn render_pane_drag_ghost(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let drag = self.pane_drag.as_ref().filter(|d| d.active)?;
+        let theme = cx.global::<Theme>();
+        let foreground = theme.foreground();
+        let pill_bg = theme.title_bar_pill_bg();
+        let pill_border = theme.title_bar_pill_border();
+        let dark = pill_bg.lightness < 0.5;
+        let doc = self.pane_doc(drag.source_pane);
+        let icon = self.pane_tab_icon(drag.source_pane);
+        let label: SharedString = doc.name.clone().into();
+        let shadow = gpui::BoxShadow::new(
+            px(0.),
+            px(6.),
+            gpui::black().opacity(if dark { 0.45 } else { 0.22 }),
+        )
+        .blur_radius(px(16.));
+
+        let ghost = div()
+            .h(px(30.))
+            .pl(px(5.))
+            .pr(px(12.))
+            .max_w(px(220.))
+            .rounded_full()
+            .bg(pill_bg.opacity(0.95))
+            .border_1()
+            .border_color(pill_border)
+            .shadow(vec![shadow])
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(7.))
+            .text_size(px(12.))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(foreground)
+            .child(crate::tab_icons::render_tab_icon(icon, 20., false))
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(label),
+            );
+
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position(drag.cursor)
+                    .offset(point(px(14.), px(10.)))
+                    .snap_to_window()
+                    .child(ghost),
+            )
+            .priority(10)
+            .into_any_element(),
+        )
     }
 
     /// Recursively render the split layout into nested flex containers. `path`
@@ -1254,6 +1850,7 @@ impl Editor {
                     }
                     .into_any_element()
                 };
+                let is_any_dragging = self.pane_drag.as_ref().is_some_and(|d| d.active);
                 // `C-x C-+` scales this pane's buffer text (Emacs text-scale).
                 let cell = div()
                     .flex_1()
@@ -1262,43 +1859,111 @@ impl Editor {
                     .px(px(8.))
                     .pt(px(if show_header { 6. } else { 8. }))
                     .pb(px(8.))
-                    .cursor(CursorStyle::IBeam);
+                    .cursor(if is_any_dragging {
+                        CursorStyle::ClosedHand
+                    } else {
+                        CursorStyle::IBeam
+                    });
                 let cell = match self.buffer_text_style(&self.pane_doc(*id).name, cx) {
                     Some((size, height)) => cell.text_size(px(size)).line_height(px(height)),
                     None => cell,
                 };
                 let selected = self.pane_is_selected(*id);
                 let dark = title_bar_bg.lightness < 0.5;
-                // Dim unfocused split panes slightly so focus reads at a glance.
+                let is_drag_source = self
+                    .pane_drag
+                    .as_ref()
+                    .is_some_and(|d| d.active && d.source_pane == *id);
+                let drop_zone = self.pane_drag.as_ref().and_then(|d| {
+                    if d.active {
+                        d.target.filter(|&(t, _)| t == *id).map(|(_, z)| z)
+                    } else {
+                        None
+                    }
+                });
+                // Dim unfocused split panes slightly so focus reads at a glance,
+                // and dim the dragged source pane further while it is picked up.
                 let mut body = div().flex_1().min_h_0().flex().flex_col();
                 if show_header {
                     body = body.child(self.render_pane_header(*id, pane_count, cx));
                 }
                 body = body.child(cell.child(content));
-                if pane_count > 1 && !selected {
+                if is_drag_source {
+                    body = body.opacity(0.42);
+                } else if pane_count > 1 && !selected {
                     body = body.opacity(0.68);
                 }
-                if !buffer_bevel {
-                    return div()
+                let card = if !buffer_bevel {
+                    div()
                         .size_full()
                         .flex()
                         .flex_col()
                         .bg(card_bg)
                         .overflow_hidden()
                         .child(body)
-                        .into_any_element();
-                }
-                crate::glass::beveled_card(
-                    body,
-                    card_bg,
-                    bevel_outer,
-                    bevel_inner,
-                    dark,
-                    selected && self.blink.window_active,
-                    glass,
+                } else {
+                    crate::glass::beveled_card(
+                        body,
+                        card_bg,
+                        bevel_outer,
+                        bevel_inner,
+                        dark,
+                        selected && self.blink.window_active,
+                        glass,
+                    )
+                    .size_full()
+                };
+                // Record the full card bounds (including header) during paint
+                // so dragging a buffer over any part of this card finds it.
+                let bounds_map = self.pane_card_bounds.clone();
+                let pane_id = *id;
+                let bounds_tracker = gpui::canvas(
+                    move |bounds, _window, _cx| {
+                        bounds_map.borrow_mut().insert(pane_id, bounds);
+                    },
+                    |_, _, _, _| {},
                 )
-                .size_full()
-                .into_any_element()
+                .absolute()
+                .inset_0();
+                let mut wrapper = div()
+                    .relative()
+                    .size_full()
+                    .child(bounds_tracker)
+                    .child(card);
+                if let Some(zone) = drop_zone {
+                    let accent = crate::theme::rgb(0x3b82f6);
+                    let mut highlight = div()
+                        .absolute()
+                        .bg(accent.opacity(0.22))
+                        .border_2()
+                        .border_color(accent.opacity(0.88))
+                        .rounded(px(8.))
+                        .rounded_smoothing_ios();
+                    highlight = match zone {
+                        DropZone::Left => highlight
+                            .top(px(4.))
+                            .bottom(px(4.))
+                            .left(px(4.))
+                            .right(gpui::relative(0.5)),
+                        DropZone::Right => highlight
+                            .top(px(4.))
+                            .bottom(px(4.))
+                            .left(gpui::relative(0.5))
+                            .right(px(4.)),
+                        DropZone::Top => highlight
+                            .top(px(4.))
+                            .bottom(gpui::relative(0.5))
+                            .left(px(4.))
+                            .right(px(4.)),
+                        DropZone::Bottom => highlight
+                            .top(gpui::relative(0.5))
+                            .bottom(px(4.))
+                            .left(px(4.))
+                            .right(px(4.)),
+                    };
+                    wrapper = wrapper.child(highlight);
+                }
+                wrapper.into_any_element()
             }
             WindowLayout::Split {
                 axis, ratio, a, b, ..
@@ -1728,19 +2393,17 @@ mod tests {
         vcx.update(|window, _| window.refresh());
         let gap_mid = ed.read_with(vcx, |e, _| {
             let leaves = e.layout.leaves();
-            let mut sorted: Vec<_> = e
-                .pane_bounds
+            let cards = e.pane_card_bounds.borrow();
+            let mut sorted: Vec<_> = leaves
                 .iter()
-                .copied()
-                .filter(|(id, _)| leaves.contains(id))
+                .filter_map(|id| cards.get(id).copied().map(|b| (*id, b)))
                 .collect();
             sorted.sort_by(|a, b| a.1.top().partial_cmp(&b.1.top()).unwrap());
             let top = sorted[0].1;
-            // Below `top`'s text bounds: 8px cell bottom padding + 2px double
-            // bevel border, then the 6px horizontal divider gap (+3px center).
+            let bottom = sorted[1].1;
             point(
                 px((f32::from(top.left()) + f32::from(top.right())) * 0.5),
-                top.bottom() + px(13.),
+                px((f32::from(top.bottom()) + f32::from(bottom.top())) * 0.5),
             )
         });
         double_click(vcx, gap_mid);
@@ -1824,9 +2487,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn pane_header_close_preserves_shared_buffers_and_collapses_clones(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn pane_header_close_kills_buffer_even_when_shown_in_other_pane(cx: &mut gpui::TestAppContext) {
         use crate::editor::{Editor, make_document};
 
         crate::editor::test_context(cx);
@@ -1836,26 +2497,36 @@ mod tests {
             e.split_window(SplitAxis::Horizontal, cx);
             let right = e.layout.leaves()[1];
 
-            // Closing a freshly cloned pane collapses the split without killing `main.rs`.
+            // Closing a cloned pane via the header "x" kills `main.rs` rather than
+            // just hiding it, and collapses the split cleanly.
             e.pane_header_close(right, cx);
             assert_eq!(e.layout.leaves().len(), 1);
-            assert_eq!(e.active.name, "main.rs");
-            assert!(e.doc("main.rs").is_some());
+            assert!(
+                e.doc("main.rs").is_none(),
+                "buffer must be closed, not hidden"
+            );
 
-            // Split again, put `zsh` in the right pane, then switch the right pane to
-            // `main.rs` (also shown in the left pane). Closing the right pane should pop back
-            // to `zsh` without killing `main.rs`.
+            // Split with `other.rs` and `zsh`, then switch the right pane to `other.rs`
+            // (so both panes display it). Hitting "x" closes `other.rs` completely and
+            // returns the right pane to `zsh`.
+            e.switch_to_doc(make_document("other.rs".into(), None, "other\n"));
             e.split_window(SplitAxis::Horizontal, cx);
             let right = e.layout.leaves()[1];
             e.select_pane(right, cx);
             e.switch_to_doc(make_document("zsh".into(), None, ""));
-            e.switch_to_buffer("main.rs", cx);
+            e.switch_to_buffer("other.rs", cx);
 
             e.pane_header_close(right, cx);
-            assert_eq!(e.layout.leaves().len(), 2, "split stays open");
+            assert_eq!(
+                e.layout.leaves().len(),
+                2,
+                "split stays open with previous buffer"
+            );
             assert_eq!(e.pane(right).unwrap().buffer, "zsh");
-            assert!(e.doc("main.rs").is_some(), "shared buffer stays alive");
-            assert_eq!(e.pane(e.layout.leaves()[0]).unwrap().buffer, "main.rs");
+            assert!(
+                e.doc("other.rs").is_none(),
+                "buffer must be closed, not hidden"
+            );
         });
     }
 
@@ -1968,5 +2639,228 @@ mod tests {
             assert_eq!(e.layout.leaves().len(), 1, "split should collapse");
             assert_eq!(e.active.name, "other.rs");
         });
+    }
+
+    #[test]
+    fn drop_zone_for_point_detects_all_four_edges() {
+        use super::{DropZone, drop_zone_for_point};
+
+        // Wide rectangle: normalized edge distances keep top/bottom accessible.
+        let rect = Bounds::from_corners(point(px(100.), px(50.)), point(px(500.), px(250.)));
+        assert_eq!(
+            drop_zone_for_point(rect, point(px(120.), px(150.))),
+            DropZone::Left
+        );
+        assert_eq!(
+            drop_zone_for_point(rect, point(px(480.), px(150.))),
+            DropZone::Right
+        );
+        assert_eq!(
+            drop_zone_for_point(rect, point(px(300.), px(65.))),
+            DropZone::Top
+        );
+        assert_eq!(
+            drop_zone_for_point(rect, point(px(300.), px(235.))),
+            DropZone::Bottom
+        );
+    }
+
+    #[test]
+    fn window_layout_move_to_split_rearranges_two_and_three_panes() {
+        use super::DropZone;
+
+        // Start with horizontal split [0 | 1].
+        let l = WindowLayout::Leaf(0).split(0, SplitAxis::Horizontal, 1, 0.5);
+
+        // Move 0 onto Top of 1 -> vertical split [0 / 1].
+        let l = l.move_to_split(0, 1, DropZone::Top);
+        assert!(matches!(
+            &l,
+            WindowLayout::Split {
+                axis: SplitAxis::Vertical,
+                a,
+                b,
+                ..
+            } if matches!(a.as_ref(), WindowLayout::Leaf(0))
+                && matches!(b.as_ref(), WindowLayout::Leaf(1))
+        ));
+
+        // Move 0 onto Bottom of 1 -> vertical split [1 / 0].
+        let l = l.move_to_split(0, 1, DropZone::Bottom);
+        assert!(matches!(
+            &l,
+            WindowLayout::Split {
+                axis: SplitAxis::Vertical,
+                a,
+                b,
+                ..
+            } if matches!(a.as_ref(), WindowLayout::Leaf(1))
+                && matches!(b.as_ref(), WindowLayout::Leaf(0))
+        ));
+
+        // Move 0 onto Left of 1 -> horizontal split [0 | 1].
+        let l = l.move_to_split(0, 1, DropZone::Left);
+        assert!(matches!(
+            &l,
+            WindowLayout::Split {
+                axis: SplitAxis::Horizontal,
+                a,
+                b,
+                ..
+            } if matches!(a.as_ref(), WindowLayout::Leaf(0))
+                && matches!(b.as_ref(), WindowLayout::Leaf(1))
+        ));
+
+        // 3 panes: [0 | [1 / 2]] -> move 2 onto Left of 0 -> [[2 | 0] | 1].
+        let three = l.split(1, SplitAxis::Vertical, 2, 0.5);
+        let moved = three.move_to_split(2, 0, DropZone::Left);
+        assert_eq!(moved.leaves(), vec![2, 0, 1]);
+        assert!(matches!(
+            &moved,
+            WindowLayout::Split {
+                axis: SplitAxis::Horizontal,
+                a,
+                b,
+                ..
+            } if matches!(b.as_ref(), WindowLayout::Leaf(1))
+                && matches!(a.as_ref(), WindowLayout::Split { axis: SplitAxis::Horizontal, .. })
+        ));
+
+        // Dropping onto self is a no-op.
+        let unchanged = moved.move_to_split(2, 2, DropZone::Right);
+        assert_eq!(unchanged.leaves(), vec![2, 0, 1]);
+    }
+
+    #[gpui::test]
+    fn dragging_buffer_title_onto_another_pane_splits_on_release(cx: &mut gpui::TestAppContext) {
+        use crate::editor::{DropZone, Editor, PaneDrag, make_document};
+
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            e.switch_to_doc(make_document("left.rs".into(), None, "left\n"));
+            e.split_window(SplitAxis::Horizontal, cx);
+            let left = e.layout.leaves()[0];
+            let right = e.layout.leaves()[1];
+            e.select_pane(right, cx);
+            e.switch_to_doc(make_document("right.rs".into(), None, "right\n"));
+
+            // Populate painted card bounds for left [0..400, 0..400] and right [400..800, 0..400].
+            {
+                let mut map = e.pane_card_bounds.borrow_mut();
+                map.insert(
+                    left,
+                    Bounds::from_corners(point(px(0.), px(0.)), point(px(400.), px(400.))),
+                );
+                map.insert(
+                    right,
+                    Bounds::from_corners(point(px(400.), px(0.)), point(px(800.), px(400.))),
+                );
+            }
+
+            // Drag `right` onto the Bottom half of `left`.
+            let target = e.pane_drag_target_at(right, point(px(200.), px(360.)));
+            assert_eq!(target, Some((left, DropZone::Bottom)));
+
+            // Self-drop yields None.
+            assert_eq!(
+                e.pane_drag_target_at(right, point(px(600.), px(200.))),
+                None
+            );
+
+            // Commit the drop: `left` on top, `right` on bottom, focus stays on `right`.
+            e.move_pane_to_split(right, left, DropZone::Bottom, cx);
+            assert_eq!(e.selected_pane, right);
+            assert_eq!(e.active.name, "right.rs");
+            assert!(matches!(
+                &e.layout,
+                WindowLayout::Split {
+                    axis: SplitAxis::Vertical,
+                    a,
+                    b,
+                    ..
+                } if matches!(a.as_ref(), WindowLayout::Leaf(id) if *id == left)
+                    && matches!(b.as_ref(), WindowLayout::Leaf(id) if *id == right)
+            ));
+
+            // Escape cancels an active drag without touching layout.
+            e.pane_drag = Some(PaneDrag {
+                source_pane: right,
+                origin: point(px(200.), px(220.)),
+                cursor: point(px(200.), px(50.)),
+                active: true,
+                target: Some((left, DropZone::Top)),
+            });
+            let esc = gpui::Keystroke::parse("escape").unwrap();
+            e.dispatch_keystroke(&esc, cx);
+            assert!(e.pane_drag.is_none());
+            assert_eq!(e.layout.leaves(), vec![left, right]);
+        });
+    }
+
+    #[gpui::test]
+    fn minibuffer_new_file_and_term_open_in_right_panel(cx: &mut gpui::TestAppContext) {
+        crate::editor::test_context(cx);
+        let dir = std::env::temp_dir().join(format!(
+            "macros-pane-right-split-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path_a = dir.join("alpha.rs");
+        let path_b = dir.join("beta.rs");
+        std::fs::write(&path_a, "fn a() {}\n").unwrap();
+
+        let ed = cx.new(crate::editor::Editor::new);
+        ed.update(cx, |e, cx| {
+            e.switch_to_doc(crate::editor::make_document(
+                "alpha.rs".into(),
+                Some(path_a.clone()),
+                "fn a() {}\n",
+            ));
+            let left = e.selected_pane;
+
+            // Opening/creating a new file via the FindFile minibuffer splits horizontally
+            // and focuses the new right-hand pane.
+            e.open_minibuffer(
+                "Find file: ",
+                crate::editor::MinibufferPurpose::FindFile,
+                &path_b.to_string_lossy(),
+                cx,
+            );
+            e.mb_submit(cx);
+            let leaves = e.layout.leaves();
+            assert_eq!(leaves.len(), 2);
+            assert_eq!(leaves[0], left);
+            let right = leaves[1];
+            assert_eq!(e.selected_pane, right);
+            assert!(matches!(
+                &e.layout,
+                WindowLayout::Split {
+                    axis: SplitAxis::Horizontal,
+                    ..
+                }
+            ));
+
+            // Re-opening a file already visible in the left pane focuses it instead of
+            // creating a duplicate third split.
+            e.prepare_right_split_for_file(&path_a.to_string_lossy(), cx);
+            assert_eq!(e.layout.leaves().len(), 2);
+            assert_eq!(e.selected_pane, left);
+
+            // Creating a new terminal from minibuffer splits to the right of the active pane.
+            assert!(crate::editor::Editor::is_new_term_command("term"));
+            assert!(crate::editor::Editor::is_new_term_command("ansi-term"));
+            e.split_right_for_minibuffer_open(cx);
+            assert_eq!(e.layout.leaves().len(), 3);
+            assert_eq!(e.layout.leaves()[1], e.selected_pane);
+
+            // In a brand-new workspace tab with an empty `[No Name]` placeholder,
+            // opening the first term/file reuses the placeholder pane without splitting.
+            e.new_workspace_tab(cx);
+            assert_eq!(e.layout.leaves().len(), 1);
+            e.split_right_for_minibuffer_open(cx);
+            assert_eq!(e.layout.leaves().len(), 1);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
