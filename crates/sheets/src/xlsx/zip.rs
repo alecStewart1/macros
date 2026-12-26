@@ -15,10 +15,10 @@
 //! Writing produces a plain single-disk archive with UTF-8 names and a fixed
 //! 1980-01-01 timestamp, so the same cells always give the same bytes.
 
+use super::XlsxError;
 use super::crc32::crc32;
 use super::deflate::deflate;
-use super::inflate::{inflate, MAX_OUTPUT};
-use super::XlsxError;
+use super::inflate::{MAX_OUTPUT, inflate};
 
 /// An OLE2 compound file — what Excel saves a password-protected workbook
 /// as (an `EncryptedPackage` stream inside), and also legacy `.xls`.
