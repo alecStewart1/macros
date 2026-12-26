@@ -118,7 +118,7 @@ fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<W
         // theme via `load-theme`) run before the window is ever
         // presented. Otherwise the first frame paints with the dark
         // bootstrap palette and then visibly "blinks" to the user's
-        // theme. We reveal the window with `activate_window()` once
+        // theme. We reveal the window with `reveal_window()` once
         // theming is applied — the same trick Zed uses to avoid a
         // flash-of-unstyled-window.
         show: false,
@@ -166,7 +166,7 @@ fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<W
             cx.spawn_in(window, async move |_workspace, cx| {
                 cx.background_executor().timer(WATCHDOG).await;
                 if !guard.swap(true, Ordering::SeqCst) {
-                    cx.update(|window, _| window.activate()).ok();
+                    cx.update(|window, _| reveal_window(window)).ok();
                 }
             })
             .detach();
@@ -288,7 +288,7 @@ fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<W
                 // Theme is applied — reveal the styled window (unless the
                 // watchdog already did).
                 if !guard.swap(true, Ordering::SeqCst) {
-                    cx.update(|window, _| window.activate()).ok();
+                    cx.update(|window, _| reveal_window(window)).ok();
                 }
 
                 // Only now run the initial buffer's mode hooks (steel-mode's
@@ -310,6 +310,30 @@ fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<W
         .unwrap();
 
     window
+}
+
+/// REVIEW:
+/// ---
+/// Reveal a window that was opened with `show: false`: map it and bring it
+/// to the front.
+///
+/// On macOS [`Window::activate`] shows *and* focuses a hidden window, so
+/// activating alone was enough. On Linux it is not: the Wayland backend's
+/// `activate` only requests an xdg-activation token for the surface — and
+/// gpui-ce documents that the window must be shown first — while the X11
+/// backend sends `_NET_ACTIVE_WINDOW`, which most WMs only honor for an
+/// already-mapped window. Either way a never-mapped window stays invisible
+/// forever, so `set_visible(true)` (MapWindow / surface map) must come
+/// first. On Wayland the compositor usually focuses the freshly mapped
+/// toplevel on its own; the token request after it is harmless best-effort.
+/// (App-level `cx.activate()` is a separate no-op on Linux — "activate is
+/// not implemented" — and is not a substitute either.)
+/// ---
+/// We can likely get rid of this in the future.
+fn reveal_window(window: &mut gpui::Window) {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    window.set_visible(true);
+    window.activate();
 }
 
 /// The DYLD_LIBRARY_PATH hijack warning text, when the environment carries
