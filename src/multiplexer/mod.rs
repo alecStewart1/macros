@@ -39,6 +39,15 @@ pub use multiplexer_protocol::{
     AccessLevel, BufferId, BufferKind, ClientId, HOST_CLIENT_ID, MAX_EDIT_BYTES, MAX_UPLOAD_BYTES,
     PROTOCOL_MIN_VERSION, PROTOCOL_VERSION, PeerPermissions, TerminalResizePolicy,
 };
+
+/// Upper bounds a remote peer's terminal resize request may take. Both the
+/// headless daemon (`daemon.rs`) and the in-editor host
+/// (`editor/multiplexer_host.rs`) route peer `TermResize` messages through
+/// this clamp before the size reaches rustty's `Grid::resize` — u16::MAX
+/// dimensions would allocate ~51 GB per screen from a single message.
+pub(crate) fn clamp_peer_term_resize(cols: u16, rows: u16) -> (u16, u16) {
+    (cols.clamp(2, 500), rows.clamp(1, 200))
+}
 pub use tailnet::fs::{
     constant_time_eq, random_hex, write_bytes_atomic_private, write_json_atomic,
 };
@@ -191,5 +200,20 @@ mod tests {
             Some("/proj/src/main.rs"),
             &pats
         ));
+    }
+
+    #[test]
+    fn peer_term_resize_is_clamped_to_sane_grids() {
+        // A hostile TermResize{65535, 65535} must never reach Grid::resize —
+        // it would allocate ~51 GB per screen.
+        assert_eq!(clamp_peer_term_resize(u16::MAX, u16::MAX), (500, 200));
+        // Both backends share the same policy; the daemon's historic bounds.
+        assert_eq!(clamp_peer_term_resize(1000, 1000), (500, 200));
+        // Undersized requests clamp up to a usable minimum.
+        assert_eq!(clamp_peer_term_resize(0, 0), (2, 1));
+        assert_eq!(clamp_peer_term_resize(1, 0), (2, 1));
+        // In-range requests pass through untouched.
+        assert_eq!(clamp_peer_term_resize(80, 24), (80, 24));
+        assert_eq!(clamp_peer_term_resize(500, 200), (500, 200));
     }
 }

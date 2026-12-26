@@ -1434,8 +1434,7 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                         return vec![];
                     };
                     if let Some(term) = doc.terminal.as_mut() {
-                        let c = cols.clamp(2, 500);
-                        let r = rows.clamp(1, 200);
+                        let (c, r) = super::clamp_peer_term_resize(cols, rows);
                         term.client_sizes.insert(client_id, (c, r));
                         let (target_c, target_r) = match policy {
                             TerminalResizePolicy::Active => (c as usize, r as usize),
