@@ -82,7 +82,7 @@ pub(super) fn dpkg_owner_is_ours(output: &str) -> bool {
 /// Verify `sig` (64 ed25519 bytes) over `artifact` with `pubkey`. Pure, so
 /// tests can exercise the crypto path without network or an embedded key.
 fn verify_signature(pubkey: &[u8], artifact: &[u8], sig: &[u8]) -> Result<(), String> {
-    use ring::signature::{UnparsedPublicKey, ED25519};
+    use ring::signature::{ED25519, UnparsedPublicKey};
 
     UnparsedPublicKey::new(&ED25519, pubkey)
         .verify(artifact, sig)
@@ -123,9 +123,8 @@ pub fn verify_artifact_signature(url: &str, file: &Path) -> Result<(), String> {
         })?;
     let sig = download::fetch_signature(url)?;
     let artifact = std::fs::read(file).map_err(|e| format!("reading downloaded package: {e}"))?;
-    verify_signature(&key, &artifact, &sig).map_err(|msg| {
+    verify_signature(&key, &artifact, &sig).inspect_err(|msg| {
         let _ = std::fs::remove_file(file);
-        msg
     })
 }
 

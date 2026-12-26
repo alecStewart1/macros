@@ -495,7 +495,11 @@ mod tests {
         // Each upload is 1 KiB decoded; the count cap (64) fires first.
         for i in 0..80u32 {
             let body = base64::encode(&vec![0u8; 1024]);
-            feed(&mut store, &format!("f=24,s=1,v=1,i={},q=2;{body}", i + 1), 0);
+            feed(
+                &mut store,
+                &format!("f=24,s=1,v=1,i={},q=2;{body}", i + 1),
+                0,
+            );
         }
         assert_eq!(store.images.len(), MAX_IMAGES);
         // The oldest ids (1..=16) were evicted; the newest remain.
@@ -506,7 +510,11 @@ mod tests {
         // the count check) is what the assertions below exercise.
         for i in 0..40u32 {
             let body = base64::encode(&vec![0u8; 7 << 20]);
-            feed(&mut store, &format!("f=24,s=1,v=1,i={},q=2;{body}", 100 + i), 0);
+            feed(
+                &mut store,
+                &format!("f=24,s=1,v=1,i={},q=2;{body}", 100 + i),
+                0,
+            );
         }
         let total: usize = store.images.values().map(|i| i.data.len()).sum();
         assert!(total <= MAX_TOTAL_IMAGE_BYTES);
@@ -529,9 +537,11 @@ mod tests {
         assert_eq!(store.placements.len(), MAX_PLACEMENTS);
         // Oldest placements were dropped, so the first pushed placement id is gone.
         assert!(!store.placements.iter().any(|p| p.placement_id == 1));
-        assert!(store
-            .placements
-            .iter()
-            .any(|p| p.placement_id == MAX_PLACEMENTS as u32 + 10));
+        assert!(
+            store
+                .placements
+                .iter()
+                .any(|p| p.placement_id == MAX_PLACEMENTS as u32 + 10)
+        );
     }
 }
