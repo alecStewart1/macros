@@ -1434,6 +1434,7 @@ impl Editor {
                     .extend(term.take_all_cached_images());
             }
             self.terminal_geom.remove(&id);
+            self.terminal_activity_timers.remove(&id);
             if self.terminal_drag == Some(id) {
                 self.terminal_drag = None;
             }
