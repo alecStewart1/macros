@@ -255,7 +255,7 @@ fn terminal_magit_repo_detection_for_local_terminal_and_files() {
     });
     assert_eq!(
         v("(magit-current-repo)"),
-        "#false",
+        "#f",
         "terminal outside any git repo should not open an unrelated perspective's repo"
     );
 
@@ -1044,16 +1044,16 @@ mod session_lib {
         engine.eval(src).unwrap();
         assert_eq!(
             v(&engine, "(equal? (session-unescape (session-escape s)) s)"),
-            "#true"
+            "#t"
         );
         // The escaped form is a single line with no raw tab.
         assert_eq!(
             v(&engine, r#"(string-contains? (session-escape s) "\n")"#),
-            "#false"
+            "#f"
         );
         assert_eq!(
             v(&engine, r#"(string-contains? (session-escape s) "\t")"#),
-            "#false"
+            "#f"
         );
     }
 
@@ -1073,7 +1073,7 @@ mod session_lib {
                 &engine,
                 "(equal? (savehist-parse (savehist-serialize rings)) rings)"
             ),
-            "#true"
+            "#t"
         );
         // Per-ring cap keeps the NEWEST entries.
         engine.eval("(savehist-set-max 1)").unwrap();
@@ -1151,7 +1151,7 @@ mod session_lib {
                 &engine,
                 "(equal? (desktop-lines->layout (desktop-layout->lines tree)) tree)"
             ),
-            "#true"
+            "#t"
         );
         // Dropping the fileless *compilation* leaf collapses its split.
         assert_eq!(
@@ -1159,11 +1159,11 @@ mod session_lib {
                 &engine,
                 r#"(desktop-prune-layout tree (lambda (l) (not (equal? (nth l 2) ""))))"#
             ),
-            r#"(split #false 0.3 (leaf "main.rs" "/p/src/main.rs" 42 #true) (leaf "lib.rs" "/p/src/lib.rs" 7 #false))"#
+            r#"(split #f 0.3 (leaf "main.rs" "/p/src/main.rs" 42 #t) (leaf "lib.rs" "/p/src/lib.rs" 7 #f))"#
         );
         assert_eq!(
             v(&engine, "(desktop-prune-layout tree (lambda (l) #f))"),
-            "#false"
+            "#f"
         );
         // Truncated input parses to #f, not half a tree.
         assert_eq!(
@@ -1171,7 +1171,7 @@ mod session_lib {
                 &engine,
                 r#"(desktop-lines->layout (list "split\th\t0.5" "leaf\t0\t1\ta\t/a"))"#
             ),
-            "#false"
+            "#f"
         );
     }
 
@@ -1214,7 +1214,7 @@ mod session_lib {
         );
         assert_eq!(v(&engine, "(nth parsed 2)"), r#""/proj/a""#);
         let out = engine.eval("(set-window-layout (cadr parsed))").unwrap();
-        assert_eq!(out.value.as_deref(), Some("#true"));
+        assert_eq!(out.value.as_deref(), Some("#t"));
         match out.commands.as_slice() {
             [EditorCommand::SetWindowLayout(spec)] => assert_eq!(spec, &layout),
             other => panic!("expected one SetWindowLayout, got {other:?}"),
@@ -1289,7 +1289,7 @@ mod session_lib {
                 |c| matches!(c, EditorCommand::SessionRefresh(cb) if cb == "desktop--save-now")
             )
         );
-        assert_eq!(v(&engine, "(desktop-auto-save?)"), "#true");
+        assert_eq!(v(&engine, "(desktop-auto-save?)"), "#t");
     }
 
     #[test]
@@ -1322,7 +1322,7 @@ mod session_lib {
         std::fs::write(&desktop_path, &saved_desktop).unwrap();
 
         // Off by default: startup neither restores the saved desktop nor arms autosave.
-        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#false");
+        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#f");
         let out = engine.eval("(session-startup)").unwrap();
         assert!(
             !out.commands
@@ -1331,7 +1331,7 @@ mod session_lib {
             "desktop should not restore by default: {:?}",
             out.commands
         );
-        assert_eq!(v(&engine, "(desktop-auto-save?)"), "#false");
+        assert_eq!(v(&engine, "(desktop-auto-save?)"), "#f");
         engine.set_session(SessionState::default());
         engine.eval("(session-save-all)").unwrap();
         assert_eq!(
@@ -1345,7 +1345,7 @@ mod session_lib {
             "restore-last-opened-files".to_string(),
             crate::settings::OptionValue::Bool(true),
         )]));
-        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#true");
+        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#t");
         let out = engine.eval("(session-startup)").unwrap();
         assert!(
             out.commands
@@ -1355,7 +1355,7 @@ mod session_lib {
             "expected saved file to restore when option is on: {:?}",
             out.commands
         );
-        assert_eq!(v(&engine, "(desktop-auto-save?)"), "#true");
+        assert_eq!(v(&engine, "(desktop-auto-save?)"), "#t");
 
         // `(desktop-save-mode #f)` overrides and queues `set-option`; a live
         // option watcher notification clears the override so Settings wins live.
@@ -1365,11 +1365,11 @@ mod session_lib {
             EditorCommand::SetOption(k, crate::settings::OptionValue::Bool(false))
                 if k == "restore-last-opened-files"
         )));
-        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#false");
+        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#f");
         engine
             .eval(r#"(run-option-watchers "restore-last-opened-files")"#)
             .unwrap();
-        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#true");
+        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#t");
     }
 
     /// The after-init entry point and the autosave tick run cleanly and keep
@@ -1396,7 +1396,7 @@ mod session_lib {
         engine
             .eval("(savehist-mode #f) (desktop-save-mode #f)")
             .unwrap();
-        assert_eq!(v(&engine, "(desktop-auto-save?)"), "#false");
+        assert_eq!(v(&engine, "(desktop-auto-save?)"), "#f");
     }
 
     /// Launched on explicit files: even with restore enabled, the saved desktop
@@ -1421,7 +1421,7 @@ mod session_lib {
             "restored the desktop: {:?}",
             out.commands
         );
-        assert_eq!(v(&engine, "(desktop-auto-save?)"), "#false");
+        assert_eq!(v(&engine, "(desktop-auto-save?)"), "#f");
         engine.set_session(SessionState::default());
         engine.eval("(session-save-all)").unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "saved desktop");
@@ -1503,7 +1503,7 @@ mod bookmarks_lib {
                     ("front-context-string" . "* MiView")
                     ("rear-context-string" . ""))))"#
             ),
-            "#true"
+            "#t"
         );
     }
 
@@ -1514,15 +1514,12 @@ mod bookmarks_lib {
             .eval(r#"(define s (string-append "a\"b\\c" "\n" "x\ty\rd"))"#)
             .unwrap();
         // The escaped form is one line with no raw quote/tab/newline…
-        assert_eq!(
-            v(&engine, r#"(string-contains? (bm-escape s) "\n")"#),
-            "#false"
-        );
+        assert_eq!(v(&engine, r#"(string-contains? (bm-escape s) "\n")"#), "#f");
         // …and parse(escape(s)) == s.
         engine
             .eval(r#"(define rt (car (bm--read-all (string-append "\"" (bm-escape s) "\""))))"#)
             .unwrap();
-        assert_eq!(v(&engine, "(equal? rt s)"), "#true");
+        assert_eq!(v(&engine, "(equal? rt s)"), "#t");
     }
 
     #[test]
@@ -1700,7 +1697,7 @@ mod bookmarks_lib {
             v(
                 &engine,
                 r#"(equal? (alist-ref (cdr (alist-ref *bookmarks* "org-capture-last-stored")) "position") 4)"#
-            ) == "#true",
+            ) == "#t",
             "position field: {e}"
         );
 
@@ -1719,7 +1716,7 @@ mod bookmarks_lib {
                 &engine,
                 r#"(equal? (alist-ref (cdr (alist-ref *bookmarks* "org-capture-last-stored")) "position") 2)"#
             ),
-            "#true",
+            "#t",
             "position with joining newline"
         );
     }
@@ -1784,7 +1781,7 @@ mod bookmarks_lib {
                 &engine,
                 r#"(equal? (alist-ref (cdr (alist-ref *bookmarks* "org-capture-last-stored")) "position") 9)"#
             ),
-            "#true",
+            "#t",
             "headline-capture position"
         );
         assert!(
@@ -1804,7 +1801,7 @@ mod bookmarks_lib {
                 &engine,
                 r#"(equal? (alist-ref (cdr (alist-ref *bookmarks* "org-capture-last-stored")) "position") 20)"#
             ),
-            "#true",
+            "#t",
             "second capture position"
         );
         assert_eq!(text, "** Inbox\n*** TODO x\n*** TODO y\n* Other\n");
@@ -1852,7 +1849,7 @@ mod bookmarks_lib {
         engine
             .eval(r#"(bookmark-store "work" "~/org/Work.org" 123 4 2 "* MiView" "")"#)
             .unwrap();
-        assert_eq!(v(&engine, r#"(bookmark-annotation "work")"#), "#false");
+        assert_eq!(v(&engine, r#"(bookmark-annotation "work")"#), "#f");
 
         engine
             .eval(r#"(bookmark-set-annotation! "work" "the chapter I keep losing")"#)
@@ -1895,7 +1892,7 @@ mod bookmarks_lib {
         engine
             .eval(r#"(bookmark-set-annotation! "work" "")"#)
             .unwrap();
-        assert_eq!(v(&engine, r#"(bookmark-annotation "work")"#), "#false");
+        assert_eq!(v(&engine, r#"(bookmark-annotation "work")"#), "#f");
         let file = v(&engine, "(bookmarks-file)");
         let text = std::fs::read_to_string(file.trim_matches('"')).unwrap();
         assert!(!text.contains("annotation"), "cleared field still on disk");
@@ -1932,7 +1929,7 @@ mod bookmarks_lib {
                 &engine,
                 r#"(equal? (cadr (car (filter pair? (bm-candidates)))) "review me")"#
             ),
-            "#true"
+            "#t"
         );
         // Selection still matches the displayed line, annotation or not — and
         // a jump actually queues the file open.
@@ -2499,7 +2496,7 @@ mod startup_buffer {
                 .unwrap()
                 .value
                 .as_deref(),
-            Some("#false")
+            Some("#f")
         );
 
         // 2. `(list-buffers)` builds one Helm source per tab group (carrying its
@@ -2628,7 +2625,7 @@ mod startup_buffer {
         ]);
 
         // 1. `dired-sidebar`: pane id 0 exists in Tab Group 2, but it shows `notes.md`,
-        //    NOT `*dired-sidebar*`. `dired-sidebar-live?` must be #false so invoking
+        //    NOT `*dired-sidebar*`. `dired-sidebar-live?` must be #f so invoking
         //    `dired-sidebar` splits instead of overwriting `notes.md`.
         engine.eval("(set! *dired-sidebar-window* 0)").unwrap();
         engine.set_snapshot(EditorSnapshot {
@@ -2644,7 +2641,7 @@ mod startup_buffer {
                 .unwrap()
                 .value
                 .as_deref(),
-            Some("#false")
+            Some("#f")
         );
 
         // 2. Interactive tab-group commands exist and `tab-group-switch` opens a Helm picker.
