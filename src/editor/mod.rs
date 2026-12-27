@@ -1221,6 +1221,7 @@ struct WorkspaceTab {
     selected_pane: usize,
     last_pane: Option<usize>,
     next_pane_id: usize,
+    winner: winner::Winner,
 }
 
 #[derive(Clone)]
@@ -1854,6 +1855,7 @@ impl Editor {
                 selected_pane: 0,
                 last_pane: None,
                 next_pane_id: 1,
+                winner: winner::Winner::default(),
             }],
             active_workspace_idx: 0,
             next_workspace_id: 2,

@@ -17,16 +17,12 @@
 ;; action. A dynamic source's function may return the same pair form. Example:
 ;;   (list (list "ada" "engineer") "alan" (list "grace" "admiral"))
 
-;; A buffer picker — a Helm application written entirely in Scheme on top of two
-;; Rust primitives: `(buffer-names)` queries the open buffers, and
-;; `switch-to-buffer` is the action. A second action (M-a → Kill) lets you close
-;; buffers from the list, like Emacs `helm-buffers-list`. Special buffers (names
-;; like *scratch*) carry a dimmed "special" annotation — a marginalia-style hint.
-(define (helm-buffer-candidate b)
-  (let ((host (multiplexer-remote-buffer-host b)))
-    (cond ((not (equal? host "")) (list b (string-append "remote:" host)))
-          ((starts-with? b "*")   (list b "special"))
-          (else b))))
+;; A buffer picker — a Helm application written in Scheme on top of
+;; `(tab-groups)` / `(buffer-names)` and `switch-to-buffer` (the shared
+;; `helm-buffer-candidate` and `helm-local-buffer-sources` helpers live in
+;; core.scm so files.scm / ediff.scm / multiplexer.scm share them too). A second
+;; action (M-a → Kill) lets you close buffers from the list, like Emacs
+;; `helm-buffers-list`.
 
 ;; Open a `host:name` remote buffer candidate from `helm-buffers`.
 (define (helm-open-remote-buffer sel)
@@ -65,9 +61,9 @@
 
 (define (helm-buffers)
   (let* ((focused (multiplexer-focused-host))
-         (cands (map helm-buffer-candidate (buffer-names)))
          (actions (list (list "Switch to buffer" 'switch-to-buffer)
-                        (list "Kill buffer"      'kill-buffer-named))))
+                        (list "Kill buffer"      'kill-buffer-named)))
+         (local-srcs (helm-local-buffer-sources actions)))
     (if (not (equal? focused ""))
         (let* ((all-remote (multiplexer-remote-buffers))
                (focused-src (helm-remote-source-for focused all-remote))
@@ -76,15 +72,41 @@
                (other-srcs (map (lambda (h) (helm-remote-source-for (nth h 0) all-remote))
                                 other-hosts)))
           (helm (cons focused-src
-                      (append other-srcs
-                              (list (list "Local Buffers" cands actions))))))
-        (helm (cons (list "Buffers" cands actions)
-                    (helm-remote-buffer-sources))))))
+                      (append other-srcs local-srcs))))
+        (helm (append local-srcs (helm-remote-buffer-sources))))))
 
 ;; Familiar aliases (Emacs names) for the same picker.
 (define (helm-buffers-list) (helm-buffers))
 (define (helm-mini)         (helm-buffers))
 (define (list-buffers)      (helm-buffers))
+
+;; Interactive tab-group switcher: pick a workspace tab group by its label
+;; (with its buffers shown as dimmed marginalia) and switch directly to it.
+(define (helm--switch-tab-group-by-label label)
+  (let loop ((gs (tab-groups)))
+    (cond
+      ((null? gs) (message (string-append "No tab group named " label)))
+      ((equal? (nth (car gs) 1) label) (switch-tab-group (nth (car gs) 0)))
+      (else (loop (cdr gs))))))
+
+(define (tab-group-switch)
+  (let ((groups (tab-groups)))
+    (if (null? groups)
+        (message "No tab groups")
+        (let ((cands
+                (map (lambda (g)
+                       (let* ((label (nth g 1))
+                              (active? (nth g 2))
+                              (bufs (nth g 3))
+                              (summary (string-join bufs ", "))
+                              (ann (if active?
+                                       (if (equal? summary "")
+                                           "active"
+                                           (string-append "active · " summary))
+                                       summary)))
+                         (if (equal? ann "") label (list label ann))))
+                     groups)))
+          (helm (list (list "Tab Groups" cands 'helm--switch-tab-group-by-label)))))))
 
 ;; Make C-x b the Helm buffer picker (overrides the minibuffer switch-buffer).
 (define-key "fundamental" "ctrl-x b" 'helm-buffers)
@@ -236,6 +258,7 @@
 (register-command 'helm-buffers-list)
 (register-command 'helm-mini)
 (register-command 'list-buffers)
+(register-command 'tab-group-switch)
 (register-command 'helm-find-files)
 (register-command 'helm-find-file-prompt)
 (register-command 'helm-recentf)

@@ -26,14 +26,16 @@
 ;; C-x 4 b — switch to a buffer in another window.
 (define (switch-to-buffer-other-window . args)
   (if (null? args)
-      (completing-read "Switch to buffer in other window: " (buffer-names)
-                       'switch-to-buffer-other-window-impl)
+      (helm (helm-local-buffer-sources
+              (list (list "Switch to buffer in other window"
+                          'switch-to-buffer-other-window-impl))))
       (switch-to-buffer-other-window-impl (car args))))
 
 ;; C-x 4 C-o — show a buffer in another window without selecting it.
 (define (display-buffer . args)
   (if (null? args)
-      (completing-read "Display buffer: " (buffer-names) 'display-buffer-impl)
+      (helm (helm-local-buffer-sources
+              (list (list "Display buffer" 'display-buffer-impl))))
       (display-buffer-impl (car args))))
 
 ;; --- find-file-at-point -----------------------------------------------------
