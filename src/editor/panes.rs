@@ -87,9 +87,15 @@ impl gpui::Render for IconTooltip {
 fn pane_icon_tooltip(
     label: &'static str,
 ) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
+    pane_text_tooltip(SharedString::from(label))
+}
+
+fn pane_text_tooltip(
+    label: SharedString,
+) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
     move |_window, cx| {
         cx.new(|_| IconTooltip {
-            text: SharedString::from(label),
+            text: label.clone(),
         })
         .into()
     }
@@ -966,6 +972,7 @@ impl Editor {
         let saved_pane_bounds = std::mem::take(&mut self.pane_bounds);
         let saved_pane_drag = self.pane_drag.take();
         let saved_hovered_pane_title = self.hovered_pane_title.take();
+        let saved_hovered_pane_header = self.hovered_pane_header.take();
         let saved_extra_cursors = std::mem::take(&mut self.extra_cursors);
         let saved_snippet_fields = std::mem::take(&mut self.snippet_fields);
         let saved_avy_hints = std::mem::take(&mut self.avy_hints);
@@ -998,6 +1005,7 @@ impl Editor {
         self.pane_bounds = saved_pane_bounds;
         self.pane_drag = saved_pane_drag;
         self.hovered_pane_title = saved_hovered_pane_title;
+        self.hovered_pane_header = saved_hovered_pane_header;
         self.extra_cursors = saved_extra_cursors;
         self.snippet_fields = saved_snippet_fields;
         self.avy_hints = saved_avy_hints;
@@ -1081,6 +1089,7 @@ impl Editor {
         self.pane_card_bounds.borrow_mut().clear();
         self.pane_drag = None;
         self.hovered_pane_title = None;
+        self.hovered_pane_header = None;
     }
 
     /// Find the first pane displaying `name` in the currently active tab group,
@@ -1363,6 +1372,7 @@ impl Editor {
         self.pane_card_bounds.borrow_mut().clear();
         self.pane_drag = None;
         self.hovered_pane_title = None;
+        self.hovered_pane_header = None;
     }
 
     /// Create a fresh title-bar workspace tab / tab group (`+` button on the
@@ -2304,6 +2314,9 @@ impl Editor {
         if self.hovered_pane_title == Some(pane_id) {
             self.hovered_pane_title = None;
         }
+        if self.hovered_pane_header == Some(pane_id) {
+            self.hovered_pane_header = None;
+        }
         if self
             .pane_drag
             .as_ref()
@@ -2429,6 +2442,9 @@ impl Editor {
             .retain(|&id, _| id == keep);
         if self.hovered_pane_title != Some(keep) {
             self.hovered_pane_title = None;
+        }
+        if self.hovered_pane_header != Some(keep) {
+            self.hovered_pane_header = None;
         }
         self.pane_drag = None;
         self.layout = WindowLayout::Leaf(keep);
@@ -2595,6 +2611,9 @@ impl Editor {
         }
         if self.hovered_pane_title == Some(removed) {
             self.hovered_pane_title = None;
+        }
+        if self.hovered_pane_header == Some(removed) {
+            self.hovered_pane_header = None;
         }
         if self
             .pane_drag
@@ -2766,9 +2785,10 @@ impl Editor {
         is_dired_file_tree_doc(self.pane_doc(pane_id))
     }
 
-    /// Per-buffer title header bar inside a beveled buffer card: displays that
-    /// pane's mode-line segments on the left and grid-toggle / split-right /
-    /// split-down / zoom / close icon buttons (with hover tooltips) on the right.
+    /// Per-buffer title header bar inside a beveled buffer card: displays a
+    /// width-responsive identity group on the left (icon, modal pill, buffer
+    /// name, dirty/read-only marker) and contextual metadata + pane actions on
+    /// the right (diagnostics, alerts, project/git, modes, grid/split/zoom/close).
     /// The dired file-tree view buffer (`*dired-sidebar*`) gets a minimal header
     /// with only its left icon (no title text) and a single top-right close
     /// (`x`) button.
@@ -2780,13 +2800,324 @@ impl Editor {
     ) -> gpui::AnyElement {
         let theme = cx.global::<Theme>();
         let foreground = theme.foreground();
-        let mode_line_fg = theme.color("mode-line-fg", foreground);
         let dark = theme.background().lightness < 0.5;
+        let is_selected = pane_id == self.selected_pane;
         let is_zoomed = self.zoomed_pane() == Some(pane_id);
+        let is_header_hovered = self.hovered_pane_header == Some(pane_id);
         let pane_doc = self.pane_doc(pane_id);
         let minimal_header = self.pane_has_minimal_icon_only_header(pane_id);
         let pane_icon = self.pane_tab_icon(pane_id);
         let pane_dimmed = pane_doc.remote.as_deref().is_some_and(|r| r.disconnected);
+
+        let fallback_width = if pane_count > 1 && !is_zoomed {
+            480.0
+        } else {
+            800.0
+        };
+        let pane_width_px = self
+            .pane_card_bounds
+            .borrow()
+            .get(&pane_id)
+            .map(|b| f32::from(b.size.width))
+            .or_else(|| {
+                self.pane_bounds
+                    .iter()
+                    .find(|(id, _)| *id == pane_id)
+                    .map(|(_, b)| f32::from(b.size.width))
+            })
+            .unwrap_or(fallback_width);
+        let header_layout = self.pane_header_layout(pane_id, pane_width_px);
+        let tier = header_layout.tier;
+
+        let title_fg = foreground.opacity(if is_selected { 0.94 } else { 0.58 });
+        let muted_fg = foreground.opacity(if is_selected {
+            if dark { 0.52 } else { 0.56 }
+        } else if dark {
+            0.34
+        } else {
+            0.38
+        });
+        let subtle_sep_fg = foreground.opacity(if dark { 0.16 } else { 0.14 });
+        let error_fg = theme.color("diagnostic-error", foreground);
+        let warning_fg = theme.color("diagnostic-warning", foreground);
+
+        let render_header_item = |side: &'static str,
+                                  idx: usize,
+                                  item: &modeline::HeaderItemKind|
+         -> gpui::AnyElement {
+            let item_id = (
+                SharedString::from(format!("pane-hdr-{side}-{idx}")),
+                pane_id,
+            );
+            match item {
+                modeline::HeaderItemKind::Pill {
+                    label,
+                    face,
+                    tooltip,
+                } => {
+                    let pill_color = face
+                        .as_ref()
+                        .map(|f| theme.color(f, warning_fg))
+                        .unwrap_or(warning_fg);
+                    let mut el = div()
+                        .id(item_id)
+                        .flex_none()
+                        .h(px(18.))
+                        .max_w(px(140.))
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(pill_color.opacity(if dark { 0.28 } else { 0.22 }))
+                        .bg(pill_color.opacity(if dark { 0.16 } else { 0.12 }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(pill_color)
+                        .child(label.clone());
+                    if let Some(tip) = tooltip {
+                        el = el
+                            .tooltip(pane_text_tooltip(tip.clone()))
+                            .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY);
+                    }
+                    el.into_any_element()
+                }
+                modeline::HeaderItemKind::Title {
+                    text,
+                    face,
+                    tooltip,
+                } => {
+                    let text_color = face
+                        .as_ref()
+                        .map(|f| {
+                            theme
+                                .color(f, title_fg)
+                                .opacity(if is_selected { 0.96 } else { 0.62 })
+                        })
+                        .unwrap_or(title_fg);
+                    let mut el = div()
+                        .id(item_id)
+                        .flex_initial()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.))
+                        .font_weight(if is_selected {
+                            gpui::FontWeight::MEDIUM
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(text_color)
+                        .child(text.clone());
+                    if let Some(tip) = tooltip {
+                        el = el
+                            .tooltip(pane_text_tooltip(tip.clone()))
+                            .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY);
+                    }
+                    el.into_any_element()
+                }
+                modeline::HeaderItemKind::Modified {
+                    modified,
+                    read_only,
+                } => {
+                    let mut group = div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.));
+                    if *read_only {
+                        group = group.child(
+                            div()
+                                .id(("pane-ro-lock", pane_id))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .tooltip(pane_icon_tooltip("Read-only buffer"))
+                                .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY)
+                                .child(
+                                    gpui::svg()
+                                        .path("icons/lock.svg")
+                                        .size(px(11.))
+                                        .text_color(muted_fg),
+                                ),
+                        );
+                    }
+                    if *modified {
+                        let dot_color = warning_fg.opacity(if is_selected { 0.95 } else { 0.65 });
+                        group = group.child(
+                            div()
+                                .id(("pane-modified-dot", pane_id))
+                                .flex_none()
+                                .size(px(6.5))
+                                .rounded_full()
+                                .bg(dot_color)
+                                .tooltip(pane_icon_tooltip("Unsaved changes"))
+                                .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY),
+                        );
+                    }
+                    group.into_any_element()
+                }
+                modeline::HeaderItemKind::Diagnostics { errors, warnings } => {
+                    let mut tip_parts = Vec::new();
+                    if *errors > 0 {
+                        tip_parts.push(if *errors == 1 {
+                            "1 error".to_string()
+                        } else {
+                            format!("{errors} errors")
+                        });
+                    }
+                    if *warnings > 0 {
+                        tip_parts.push(if *warnings == 1 {
+                            "1 warning".to_string()
+                        } else {
+                            format!("{warnings} warnings")
+                        });
+                    }
+                    let mut diag_el = div()
+                        .id(item_id)
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .tooltip(pane_text_tooltip(SharedString::from(tip_parts.join(", "))))
+                        .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY);
+                    if *errors > 0 {
+                        diag_el = diag_el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.5))
+                                .text_color(error_fg)
+                                .child(div().size(px(5.5)).rounded_full().bg(error_fg))
+                                .child(format!("{errors}")),
+                        );
+                    }
+                    if *warnings > 0 {
+                        diag_el = diag_el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.5))
+                                .text_color(warning_fg)
+                                .child(div().size(px(5.5)).rounded_full().bg(warning_fg))
+                                .child(format!("{warnings}")),
+                        );
+                    }
+                    diag_el.into_any_element()
+                }
+                modeline::HeaderItemKind::GitBranch {
+                    branch,
+                    face,
+                    max_width_px,
+                } => {
+                    let base = face
+                        .as_deref()
+                        .map(|f| theme.color(f, muted_fg))
+                        .unwrap_or_else(|| theme.color("magit-branch", muted_fg));
+                    let git_color = base.opacity(if dark { 0.76 } else { 0.82 });
+                    div()
+                        .id(item_id)
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.5))
+                        .text_size(px(11.))
+                        .tooltip(pane_text_tooltip(SharedString::from(format!(
+                            "Git branch: {branch}"
+                        ))))
+                        .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY)
+                        .child(
+                            gpui::svg()
+                                .path("icons/git-branch.svg")
+                                .size(px(11.))
+                                .text_color(git_color.opacity(0.85)),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(*max_width_px))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_color(git_color)
+                                .child(branch.clone()),
+                        )
+                        .into_any_element()
+                }
+                modeline::HeaderItemKind::LspReady { servers } => {
+                    let lsp_dot = theme.color("evil-insert", muted_fg).opacity(if dark {
+                        0.75
+                    } else {
+                        0.80
+                    });
+                    div()
+                        .id(item_id)
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(px(10.5))
+                        .text_color(muted_fg)
+                        .tooltip(pane_text_tooltip(SharedString::from(format!(
+                            "LSP ready: {servers}"
+                        ))))
+                        .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY)
+                        .child(div().size(px(5.)).rounded_full().bg(lsp_dot))
+                        .child("LSP")
+                        .into_any_element()
+                }
+                modeline::HeaderItemKind::Text {
+                    text,
+                    face,
+                    max_width_px,
+                    tooltip,
+                    muted,
+                } => {
+                    let text_color = match (face.as_deref(), *muted) {
+                        (Some(f), true) => {
+                            theme
+                                .color(f, muted_fg)
+                                .opacity(if dark { 0.78 } else { 0.84 })
+                        }
+                        (Some(f), false) => theme.color(f, title_fg),
+                        (None, true) => muted_fg,
+                        (None, false) => title_fg,
+                    };
+                    let bold = face.as_deref().is_some_and(|f| theme.is_bold(f));
+                    let mut el = div()
+                        .id(item_id)
+                        .flex_none()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.))
+                        .text_color(text_color)
+                        .when(bold, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                        .child(text.clone());
+                    if let Some(w) = max_width_px {
+                        el = el.max_w(px(*w));
+                    }
+                    if let Some(tip) = tooltip {
+                        el = el
+                            .tooltip(pane_text_tooltip(tip.clone()))
+                            .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY);
+                    }
+                    el.into_any_element()
+                }
+            }
+        };
 
         let is_dragging_this = self
             .pane_drag
@@ -2879,33 +3210,19 @@ impl Editor {
                 .ml(px(2.))
                 .justify_center();
         } else {
-            let base_fg = mode_line_fg;
-            let segments = self.pane_mode_line_segments(pane_id);
-            let mut title_row = div()
+            let mut identity_row = div()
                 .flex_initial()
                 .min_w_0()
                 .flex()
                 .flex_row()
                 .items_center()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_size(px(12.))
-                .text_color(base_fg);
-            for (text, face) in segments {
-                let color = face
-                    .as_ref()
-                    .map(|f| theme.color(f, base_fg))
-                    .unwrap_or(base_fg);
-                let bold = face.as_ref().is_some_and(|f| theme.is_bold(f));
-                title_row = title_row.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .text_color(color)
-                        .when(bold, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                        .child(text),
-                );
+                .gap(px(6.))
+                .overflow_hidden();
+
+            for (idx, item) in header_layout.left.iter().enumerate() {
+                identity_row = identity_row.child(render_header_item("l", idx, item));
             }
+
             title_pill = title_pill
                 .flex_initial()
                 .min_w_0()
@@ -2914,7 +3231,7 @@ impl Editor {
                 .pl(px(2.))
                 .pr(px(8.))
                 .gap(px(5.))
-                .child(title_row);
+                .child(identity_row);
         }
         if show_move_pill {
             title_pill = title_pill.bg(pill_bg);
@@ -2928,12 +3245,21 @@ impl Editor {
             .items_center()
             .child(title_pill);
 
+        // Right-side Scheme-ordered contextual metadata.
+        let mut meta_items: Vec<gpui::AnyElement> = Vec::new();
+        if !minimal_header {
+            for (idx, item) in header_layout.right.iter().enumerate() {
+                meta_items.push(render_header_item("r", idx, item));
+            }
+        }
+
         let settings = cx.global::<crate::settings::Settings>();
         let glass = settings.liquid_glass();
         let buffer_bevel = settings.buffer_bevel();
         let is_any_dragging = self.pane_drag.as_ref().is_some_and(|d| d.active);
 
         let mut header = div()
+            .id(("pane-header", pane_id))
             .h(px(crate::glass::PANE_HEADER_HEIGHT))
             .w_full()
             .flex_none()
@@ -2949,6 +3275,19 @@ impl Editor {
             } else {
                 CursorStyle::Arrow
             })
+            .on_hover(cx.listener(move |this, &hovered, _window, cx| {
+                let next = if hovered {
+                    Some(pane_id)
+                } else if this.hovered_pane_header == Some(pane_id) {
+                    None
+                } else {
+                    return;
+                };
+                if this.hovered_pane_header != next {
+                    this.hovered_pane_header = next;
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _ev, _window, cx| {
@@ -2989,7 +3328,11 @@ impl Editor {
         }
         header = header.child(left_group);
 
-        let icon_fg = foreground.opacity(0.55);
+        let icon_fg = foreground.opacity(if is_selected || is_header_hovered {
+            0.55
+        } else {
+            0.35
+        });
         let icon_hover_fg = foreground.opacity(0.95);
         let icon_hover_bg = foreground.opacity(if dark { 0.10 } else { 0.08 });
         let active_btn_bg = foreground.opacity(if dark { 0.14 } else { 0.10 });
@@ -3058,7 +3401,16 @@ impl Editor {
                 self.pane_terminal_id(pane_id).is_none() && self.doc_supports_grid_toggle(pane_doc);
             let is_grid_active = pane_doc.grid.is_some();
 
-            if show_grid_toggle {
+            // Reclaim horizontal room in unfocused or narrow split headers by
+            // showing secondary split/zoom controls on header hover while
+            // keeping zoom + close accessible on focused narrow splits.
+            let show_split_buttons =
+                is_header_hovered || (is_selected && tier >= modeline::HeaderWidthTier::Medium);
+            let show_zoom_button = is_header_hovered || is_selected || is_zoomed;
+            let show_grid_button =
+                show_grid_toggle && (is_header_hovered || is_selected || is_grid_active);
+
+            if show_grid_button {
                 actions = actions.child(icon_btn(
                     "pane-grid-toggle",
                     "icons/grid.svg",
@@ -3077,26 +3429,29 @@ impl Editor {
                     Self::pane_header_toggle_grid,
                 ));
             }
-            actions = actions
-                .child(icon_btn(
-                    "pane-split-right",
-                    "icons/split-right.svg",
-                    "Split Right",
-                    icon_fg,
-                    false,
-                    true,
-                    |this, id, cx| this.pane_header_split(id, SplitAxis::Horizontal, cx),
-                ))
-                .child(icon_btn(
-                    "pane-split-down",
-                    "icons/split-down.svg",
-                    "Split Down",
-                    icon_fg,
-                    false,
-                    true,
-                    |this, id, cx| this.pane_header_split(id, SplitAxis::Vertical, cx),
-                ))
-                .child(icon_btn(
+            if show_split_buttons {
+                actions = actions
+                    .child(icon_btn(
+                        "pane-split-right",
+                        "icons/split-right.svg",
+                        "Split Right",
+                        icon_fg,
+                        false,
+                        true,
+                        |this, id, cx| this.pane_header_split(id, SplitAxis::Horizontal, cx),
+                    ))
+                    .child(icon_btn(
+                        "pane-split-down",
+                        "icons/split-down.svg",
+                        "Split Down",
+                        icon_fg,
+                        false,
+                        true,
+                        |this, id, cx| this.pane_header_split(id, SplitAxis::Vertical, cx),
+                    ));
+            }
+            if show_zoom_button {
+                actions = actions.child(icon_btn(
                     "pane-zoom",
                     if is_zoomed {
                         "icons/minimize-2.svg"
@@ -3109,6 +3464,7 @@ impl Editor {
                     can_zoom,
                     Self::pane_header_toggle_zoom,
                 ));
+            }
         }
         actions = actions.child(icon_btn(
             "pane-close",
@@ -3119,7 +3475,30 @@ impl Editor {
             true,
             Self::pane_header_close,
         ));
-        header = header.child(actions);
+
+        let mut right_group = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.));
+        if !meta_items.is_empty() {
+            let mut meta_row = div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.));
+            for item in meta_items {
+                meta_row = meta_row.child(item);
+            }
+            right_group = right_group
+                .child(meta_row)
+                .child(div().flex_none().w(px(1.)).h(px(12.)).bg(subtle_sep_fg));
+        }
+        right_group = right_group.child(actions);
+
+        header = header.child(right_group);
 
         header.into_any_element()
     }
