@@ -84,6 +84,29 @@ impl PtyProcess {
         process_args_for_pid(fg_pgid)
     }
 
+    /// Returns the live working directory of the PTY's foreground process (or
+    /// child shell) when discoverable by the OS (macOS / Linux), or `None` if
+    /// unavailable, not running, or the forked child has not yet completed
+    /// `chdir` + `execve`.
+    pub fn child_cwd(&self) -> Option<PathBuf> {
+        let (fg_pgid, root_pid) = {
+            let guard = self.state.lock().ok()?;
+            let st = (*guard).as_ref()?;
+            // SAFETY: `st.master_fd` is a valid open PTY master file descriptor.
+            let pgid = unsafe { libc::tcgetpgrp(st.master_fd.as_raw_fd()) };
+            (pgid, st.pid)
+        };
+        if root_pid <= 0 || is_pre_exec_fork(root_pid) {
+            return None;
+        }
+        if fg_pgid > 0
+            && let Some(dir) = process_cwd_for_pid(fg_pgid)
+        {
+            return Some(dir);
+        }
+        process_cwd_for_pid(root_pid)
+    }
+
     /// Spawns the configured command attached to a fresh POSIX PTY.
     pub fn start(&self, config: &PtySpawnConfig, callbacks: PtyCallbacks) -> Result<(), PtyError> {
         let mut guard = self
@@ -800,6 +823,86 @@ fn parse_darwin_procargs2(buf: &[u8]) -> Vec<String> {
         args.push(exec);
     }
     args
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn current_exe_canonical() -> Option<&'static PathBuf> {
+    static EXE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+    })
+    .as_ref()
+}
+
+/// Returns `true` when `pid` still points at this process's own executable (or
+/// can no longer be inspected), meaning the freshly-forked child has not yet
+/// completed `chdir` + `execve` and its OS cwd would reflect the parent's cwd.
+#[cfg(target_os = "macos")]
+fn is_pre_exec_fork(pid: libc::pid_t) -> bool {
+    let mut buf = [0u8; 4096];
+    // SAFETY: `buf` is a valid writable byte buffer of length `buf.len()`.
+    let rc = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if rc <= 0 {
+        return true;
+    }
+    let Ok(path_str) = std::str::from_utf8(&buf[..rc as usize]) else {
+        return true;
+    };
+    let pid_path = Path::new(path_str);
+    let pid_canon = std::fs::canonicalize(pid_path).unwrap_or_else(|_| pid_path.to_path_buf());
+    current_exe_canonical().is_some_and(|me| me == &pid_canon)
+}
+
+#[cfg(target_os = "linux")]
+fn is_pre_exec_fork(pid: libc::pid_t) -> bool {
+    let Ok(pid_path) = std::fs::read_link(format!("/proc/{pid}/exe")) else {
+        return true;
+    };
+    let pid_canon = std::fs::canonicalize(&pid_path).unwrap_or(pid_path);
+    current_exe_canonical().is_some_and(|me| me == &pid_canon)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn is_pre_exec_fork(_pid: libc::pid_t) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn process_cwd_for_pid(pid: libc::pid_t) -> Option<PathBuf> {
+    let mut vpi = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: `vpi` is properly aligned and sized for `PROC_PIDVNODEPATHINFO`.
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            vpi.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if rc != size {
+        return None;
+    }
+    // SAFETY: `proc_pidinfo` returned `size`, confirming the struct was fully populated.
+    let vpi = unsafe { vpi.assume_init() };
+    let raw = vpi.pvi_cdir.vip_path.as_flattened();
+    let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+    let bytes: Vec<u8> = raw[..len].iter().map(|&c| c as u8).collect();
+    let path = std::str::from_utf8(&bytes).ok()?;
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+#[cfg(target_os = "linux")]
+fn process_cwd_for_pid(pid: libc::pid_t) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_cwd_for_pid(_pid: libc::pid_t) -> Option<PathBuf> {
+    None
 }
 
 #[cfg(target_os = "macos")]
