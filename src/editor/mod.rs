@@ -1366,6 +1366,11 @@ struct WorkspaceTab {
     last_pane: Option<usize>,
     next_pane_id: usize,
     winner: winner::Winner,
+    /// Whether this workspace tab should remain visible in the title bar even
+    /// when none of its panes show a `Primary` buffer (e.g. a user explicitly
+    /// opened `*scratch*`, `*Help*`, or a mode-less special buffer in this tab
+    /// group, as opposed to a tab falling back to `*scratch*` on `kill-buffer`).
+    show_non_primary: bool,
 }
 
 #[derive(Clone)]
@@ -2020,6 +2025,7 @@ impl Editor {
                 last_pane: None,
                 next_pane_id: 1,
                 winner: winner::Winner::default(),
+                show_non_primary: false,
             }],
             active_workspace_idx: 0,
             last_local_workspace_id: Some(1),
