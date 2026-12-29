@@ -387,6 +387,10 @@ struct Document {
     /// in the editor-wide [`Editor::image_cache`]; this just records which lines
     /// display which image (Org inline images / LaTeX previews).
     line_images: HashMap<usize, (PathBuf, usize)>,
+    /// For remote multiplexed Writer (`prose-mode`) buffers: maps each Markdown
+    /// image `src` string to its locally cached blob path fetched from the host
+    /// via `GET /v1/blobs/{sha256}`.
+    prose_remote_blobs: HashMap<String, PathBuf>,
     /// Overlays / text properties / folds for this buffer.
     overlays: Overlays,
     /// Buffer-local variables (Scheme `buffer-local-set`/`-get`).
@@ -1011,6 +1015,12 @@ pub struct Editor {
     /// re-scan (toggle) reuses the bitmap instead of re-decoding. Not swapped on
     /// buffer switch — it's a process-wide bitmap cache.
     image_cache: HashMap<PathBuf, CachedImage>,
+    /// Image paths currently decoding on a background thread (prevents spawning
+    /// duplicate decodes across back-to-back paints).
+    image_loading: HashSet<PathBuf>,
+    /// Image paths whose last decode failed, keyed by file mtime so a failed
+    /// image isn't re-decoded every frame unless replaced on disk.
+    image_failed: HashMap<PathBuf, Option<std::time::SystemTime>>,
     /// The open transient popup, if any (the magit / `transient.el` pattern).
     transient: Option<TransientState>,
     /// The open right-click context menu, if any.
@@ -1988,6 +1998,8 @@ impl Editor {
             recenter_cycle: 0,
             recenter_point: usize::MAX,
             image_cache: HashMap::new(),
+            image_loading: HashSet::new(),
+            image_failed: HashMap::new(),
             transient: None,
             context_menu: None,
             context_menu_seq: 0,
@@ -3099,6 +3111,7 @@ fn blank_document(
         line_icons: HashMap::new(),
         gutter_dots: HashMap::new(),
         line_images: HashMap::new(),
+        prose_remote_blobs: HashMap::new(),
         overlays: Overlays::default(),
         locals: HashMap::new(),
         diff_marks: HashMap::new(),
