@@ -1606,6 +1606,7 @@ impl Editor {
                 self.script
                     .set_options(cx.global::<crate::settings::Settings>().snapshot());
                 if let Some(ref k) = notify_key {
+                    self.publish_point();
                     self.script
                         .dispatch_action("run-option-watchers", Some(k.as_str()));
                 }
@@ -1642,6 +1643,24 @@ impl Editor {
                     self.reconcile_server(true, cx);
                 }
                 cx.notify();
+            }
+            SaveOption(key, value) => {
+                let entity_id = cx.entity_id();
+                let overridden = cx
+                    .try_global::<crate::gui_settings::GuiSettingsState>()
+                    .is_some_and(|s| s.is_option_overridden(&key));
+                crate::settings_window::apply_options_all_windows_except(
+                    &[(key.as_str(), value)],
+                    Some(entity_id),
+                    cx,
+                );
+                self.sync_settings_from_global(Some(&key), cx);
+                if overridden {
+                    self.echo(
+                        format!("Saved {key} (note: overridden by init.scm on restart)"),
+                        cx,
+                    );
+                }
             }
             DefineOption(defined) => {
                 let defined = *defined;
