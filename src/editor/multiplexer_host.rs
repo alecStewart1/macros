@@ -789,6 +789,7 @@ impl Editor {
         }
         self.publish_multiplexer_ui_snapshot();
         self.refresh_multiplexer_dashboard(cx);
+        cx.notify();
         Ok((pairing, qr_path))
     }
 
@@ -801,6 +802,7 @@ impl Editor {
             }
             self.publish_multiplexer_ui_snapshot();
             self.refresh_multiplexer_dashboard(cx);
+            cx.notify();
         }
     }
 
