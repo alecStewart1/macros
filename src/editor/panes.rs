@@ -1055,6 +1055,10 @@ impl Editor {
         let target_idx = self.workspace_tabs.len() - 1;
         self.swap_workspace_tab_state(target_idx);
         self.sync_active_buffer_to_selected_pane(cx);
+        // Deliberately switching workspace tabs should let `buffer-select-hook`
+        // (e.g. `perspective-follow`) track the target tab group's project
+        // without altering the tab group's `show_non_primary` visibility flag.
+        self.run_hook("buffer-select-hook");
         self.sync_tab_groups();
         cx.notify();
     }
@@ -1621,6 +1625,12 @@ impl Editor {
             return;
         }
         self.prepare_new_workspace_tab();
+        let new_tab_start_dir = || {
+            dir.filter(|p| p.is_dir())
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| crate::runtime::home_dir().map(|p| p.to_string_lossy().into_owned()))
+                .unwrap_or_default()
+        };
         match action {
             NewBufferMenuAction::NewEmptyBuffer => {
                 self.new_empty_buffer(cx);
@@ -1640,13 +1650,7 @@ impl Editor {
                 // button start in `$HOME` (`%USERPROFILE%` on Windows); CLI
                 // launches pass the caller shell's working directory when
                 // available.
-                let start_dir = dir
-                    .filter(|p| p.is_dir())
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .or_else(|| {
-                        crate::runtime::home_dir().map(|p| p.to_string_lossy().into_owned())
-                    })
-                    .unwrap_or_default();
+                let start_dir = new_tab_start_dir();
                 self.script
                     .dispatch_action("term-in-directory", Some(&start_dir));
             }
@@ -1673,9 +1677,13 @@ impl Editor {
                 self.script.dispatch_action("welcome", None);
             }
             NewBufferMenuAction::TermProgram(program) => {
-                // Keep pane 0 ephemeral so `term-open` replaces it in place.
-                self.publish_point();
-                self.script.dispatch_action("term-open", Some(&program));
+                // Keep pane 0 ephemeral so `term-open-in-directory` replaces it
+                // in place. Start in `$HOME` (or CLI `dir`), matching `+` ->
+                // Terminal and remote `NewTabGroup`, rather than inheriting the
+                // previous tab group's directory or a sticky perspective.
+                let start_dir = new_tab_start_dir();
+                self.script
+                    .dispatch_action_args("term-open-in-directory", vec![program, start_dir]);
             }
             NewBufferMenuAction::Command { name, arg } => {
                 // Keep pane 0 ephemeral so whatever buffer the command opens
@@ -1702,6 +1710,10 @@ impl Editor {
         }
         self.swap_workspace_tab_state(target_idx);
         self.sync_active_buffer_to_selected_pane(cx);
+        // Deliberately switching workspace tabs should let `buffer-select-hook`
+        // (e.g. `perspective-follow`) track the target tab group's project
+        // without altering the tab group's `show_non_primary` visibility flag.
+        self.run_hook("buffer-select-hook");
         self.sync_tab_groups();
         cx.notify();
     }
@@ -2188,6 +2200,7 @@ impl Editor {
         }
         if self.panes.len() == 1 && self.active.name == "*welcome*" {
             self.mark_pane_ephemeral(self.selected_pane);
+            self.publish_point();
             self.script.dispatch_action("term", None);
             return;
         }
@@ -2195,6 +2208,7 @@ impl Editor {
         self.split_window_ratio(axis, ratio, cx);
         self.mark_pane_ephemeral(new_id);
         self.select_pane(new_id, cx);
+        self.publish_point();
         self.script.dispatch_action("term", None);
     }
 
