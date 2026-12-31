@@ -1669,6 +1669,14 @@ impl Editor {
                     );
                 }
             }
+            SyncAuthinfo(sync) => {
+                let entity_id = cx.entity_id();
+                crate::settings_window::sync_authinfo_all_windows_except(
+                    *sync,
+                    Some(entity_id),
+                    cx,
+                );
+            }
             DefineOption(defined) => {
                 let defined = *defined;
                 let default_opt = defined.spec.default_option_value();
